@@ -1,14 +1,3 @@
-//! Local-only MCP server store (0600 atomic JSON persistence) with secret
-//! redaction and single-flight local OAuth token refresh.
-//!
-//! Storage path isolation:
-//! - [`WorkspaceScope::Local`] (signed out): `{profile.store_root}/mcp-servers.json`
-//!   so the local profile stays completely isolated from synced accounts.
-//! - [`WorkspaceScope::Synced`] / [`WorkspaceScope::Development`]:
-//!   `{profile.store_root}/mcp-local-servers.json` (stores `Stdio` servers and
-//!   any remote servers explicitly marked `local_only: true`): the account's
-//!   own, so signing in as someone else never runs agents with its tokens.
-
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -23,21 +12,17 @@ use crate::profile::EngineProfile;
 use crate::runner::write_private_atomic;
 
 const STORE_VERSION: u32 = 1;
-/// Refresh a local OAuth access token when it has less than 60s remaining.
 const OAUTH_REFRESH_LEAD_MS: i64 = 60_000;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Resolve the local store file path for a profile + device data dir.
 pub fn store_path_for(profile: &EngineProfile, data_dir: &Path) -> PathBuf {
     match profile.scope() {
         WorkspaceScope::Local => profile.store_root().join("mcp-servers.json"),
         WorkspaceScope::Synced | WorkspaceScope::Development => {
             let path = profile.store_root().join("mcp-local-servers.json");
-            // (Builds before 0.3.19 kept one file for every account: the
-            // first to sign in here since has it, and no other.)
             let shared = data_dir.join("mcp-local-servers.json");
             if !path.exists() && shared.exists() {
                 let _ = std::fs::create_dir_all(profile.store_root());
@@ -50,7 +35,6 @@ pub fn store_path_for(profile: &EngineProfile, data_dir: &Path) -> PathBuf {
     }
 }
 
-/// Persisted OAuth token bundle for a locally-stored remote MCP server.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalOAuthState {
@@ -59,7 +43,6 @@ pub struct LocalOAuthState {
     pub refresh_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_type: Option<String>,
-    /// Unix ms timestamp when `access_token` expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
     pub token_endpoint: String,
@@ -94,7 +77,6 @@ impl std::fmt::Debug for LocalOAuthState {
     }
 }
 
-/// Full local MCP server record persisted on disk (0600).
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LocalMcpServer {
@@ -195,8 +177,6 @@ impl std::fmt::Debug for LocalMcpServer {
 }
 
 impl LocalMcpServer {
-    /// Convert to a redacted [`McpServerView`]. Never exposes `env` values,
-    /// `headers` values, bearer tokens, or OAuth credentials.
     pub fn to_view(&self) -> McpServerView {
         let mut env_keys: Vec<String> = self.env.keys().cloned().collect();
         env_keys.sort();
@@ -286,7 +266,6 @@ impl LocalMcpServer {
     }
 }
 
-/// Resolved upstream URL and auth headers ready for the loopback gateway.
 #[derive(Clone)]
 pub struct ResolvedLocalUpstream {
     pub url: String,
@@ -312,16 +291,13 @@ struct LocalStoreFile {
     servers: Vec<LocalMcpServer>,
 }
 
-/// Thread-safe local MCP server store backed by a 0600 JSON file.
 pub struct LocalStore {
     path: PathBuf,
     servers: Mutex<Vec<LocalMcpServer>>,
-    /// Per-server single-flight mutex for local OAuth `refresh_token` grants.
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl LocalStore {
-    /// Open or initialize the store at `path`.
     pub fn open(path: PathBuf) -> Self {
         let servers = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<LocalStoreFile>(&bytes) {
@@ -375,7 +351,6 @@ impl LocalStore {
             .collect()
     }
 
-    /// Insert or replace a server entry and persist atomically at `0600`.
     pub fn upsert(&self, mut server: LocalMcpServer) -> Result<McpServerView, String> {
         server.updated_at = now_ms();
         let mut servers = lock(&self.servers);
@@ -440,8 +415,6 @@ impl LocalStore {
         Ok(Some(view))
     }
 
-    /// Keep what a refresh of `previous` answered, unless that's no longer
-    /// what the server signs in with.
     fn replace_oauth_tokens(&self, id: &str, previous: &str, refreshed: LocalOAuthState) -> Result<bool, String> {
         let mut servers = lock(&self.servers);
         let Some(server) = servers.iter_mut().find(|s| s.id == id) else {
@@ -506,9 +479,6 @@ impl LocalStore {
             .clone()
     }
 
-    /// Resolve the upstream URL and auth headers for a local remote server,
-    /// performing a single-flight OAuth `refresh_token` grant if expiring or
-    /// `force_refresh` is requested.
     pub async fn resolve_upstream(
         &self,
         id: &str,
@@ -580,13 +550,10 @@ impl LocalStore {
                     });
                 }
 
-                // Single-flight local refresh per server id.
                 let previous_token = oauth.access_token.clone();
                 let gate = self.refresh_lock_for(id);
                 let _guard = gate.lock().await;
 
-                // Re-read after acquiring the gate: a concurrent waiter may
-                // have already refreshed the token.
                 let current = self
                     .get(id)
                     .ok_or_else(|| format!("MCP server '{id}' not found"))?;
@@ -635,8 +602,6 @@ impl LocalStore {
                         err.message
                     })?;
 
-                // Signed out, signed in again or moved while it was asked for:
-                // what's there now stands.
                 if !self.replace_oauth_tokens(id, &current_oauth.access_token, refreshed.clone())? {
                     return Err(format!("MCP server '{id}' changed while its sign-in was renewed"));
                 }
@@ -820,7 +785,6 @@ mod tests {
         );
     }
 
-    /// A refresh answered after its server signed out changes nothing.
     #[test]
     fn a_refresh_never_undoes_a_sign_out() {
         let dir = tempfile::tempdir().unwrap();
@@ -852,8 +816,6 @@ mod tests {
         assert!(store.get("s").unwrap().oauth.is_none());
     }
 
-    /// One file once served every account: the first to sign in has it, and
-    /// nobody after.
     #[test]
     fn a_shared_store_becomes_the_first_accounts_own() {
         let dir = tempfile::tempdir().unwrap();
@@ -894,13 +856,11 @@ mod tests {
         assert_eq!(view.storage, McpStorage::Local);
         assert_eq!(view.status, McpServerStatus::Connected);
 
-        // View JSON must never leak secret values.
         let view_json = serde_json::to_string(&view).unwrap();
         assert!(!view_json.contains("super-secret-env-val"));
         assert!(!view_json.contains("super-secret-header-val"));
         assert!(!view_json.contains("super-secret-bearer"));
 
-        // Permissions on Unix must be 0600.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -908,7 +868,6 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        // Disable & reload from disk.
         let disabled = store.set_enabled("my-tool", false).unwrap().unwrap();
         assert_eq!(disabled.status, McpServerStatus::Disabled);
 

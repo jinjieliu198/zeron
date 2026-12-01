@@ -36,7 +36,6 @@ if (process.argv[2] === 'server') {
       await assert.rejects(waiting,/cancelled/);
       await assert.rejects(tool.execute('call',{mode:'crash'}),/exited/);
       assert.equal(handlers.message_end, undefined, "native RPC reports provider failures directly");
-      // Restarting the session must not let an old child's exit fail new RPCs.
       await handlers.session_start();
       assert.equal((await tools.zeron_whoami.execute('call',{})).content[0].text,chat);
     } finally { handlers.session_shutdown(); }

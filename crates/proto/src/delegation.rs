@@ -1,45 +1,29 @@
-//! Delegated work: a chat handing a turn to one of its children, and being
-//! woken with what it came to. The parent's host keeps each piece as a
-//! [`DelegatedTask`], watches the child wherever it runs, and sends the
-//! parent one message for everything that settled since it last looked.
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::HarnessId;
 
-/// How the parent waits for a task.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DelegationMode {
-    /// The parent's turn goes on (and may end): Zeron wakes it with the result.
     #[default]
     Async,
-    /// A tool call of the parent's turn blocks until the child settles and
-    /// returns the result itself, so nothing is delivered.
     Wait,
 }
 
-/// When an async task's settling wakes its parent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CompletionWake {
-    /// As soon as it settles and the parent is idle (with whatever else
-    /// settled by then).
     #[default]
     Always,
-    /// Once every task of its cohort (those the same parent turn started) has
-    /// settled.
     SettledOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DelegatedStatus {
-    /// Sent, and not seen running yet.
     Queued,
     Running,
-    /// The child asks something.
     AwaitingInput,
     Completed,
     Failed,
@@ -52,34 +36,24 @@ impl DelegatedStatus {
     }
 }
 
-/// Where a task's result stands on its way to the parent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DeliveryState {
-    /// Not sent (the task may still run).
     #[default]
     Pending,
-    /// Being sent as [`DelegatedTask::delivery_message_id`].
     Delivered,
-    /// The parent has it: its wake turn started, or a tool call returned it.
     Acknowledged,
-    /// The parent isn't to have it (stopped, archived, cancelled by it, or
-    /// superseded by a later task of the same child).
     Disposed,
 }
 
-/// Whether what one parent turn started may still wake the parent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CohortDisposition {
     #[default]
     Open,
-    /// The person stopped or archived the parent: late results are disposed.
     Stopped,
 }
 
-/// The child's session row as the task was sent: what settles the task is the
-/// first end that moves past it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DelegationBaseline {
@@ -87,28 +61,22 @@ pub struct DelegationBaseline {
     pub last_outcome_at: Option<DateTime<Utc>>,
 }
 
-/// A child's open question that a queued wake tells the parent about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DelegatedInput {
     pub request_id: String,
-    /// The wake that told the parent, once sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
 }
 
-/// One turn delegated to a child chat.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DelegatedTask {
     pub task_id: String,
     pub parent_chat_id: String,
-    /// The parent turn that started it (its opening message): its cohort.
     pub parent_turn_id: String,
     pub child_chat_id: String,
-    /// The device hosting the child.
     pub target_device_id: String,
-    /// The message that started the child's turn.
     pub message_id: String,
     pub harness: HarnessId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,14 +92,12 @@ pub struct DelegatedTask {
     pub delivery_message_id: Option<String>,
     #[serde(default)]
     pub baseline: DelegationBaseline,
-    /// Seen running since it was sent.
     #[serde(default)]
     pub saw_active: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_at: Option<DateTime<Utc>>,
-    /// The child's final reply (or why it has none), once settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,12 +105,10 @@ pub struct DelegatedTask {
 }
 
 impl DelegatedTask {
-    /// Still to settle, and still the parent's to wait for.
     pub fn is_open(&self) -> bool {
         !self.status.is_settled() && self.delivery_state != DeliveryState::Disposed
     }
 
-    /// Its parent isn't finished: the task runs, or its result is on its way.
     pub fn holds_parent(&self) -> bool {
         match self.delivery_state {
             DeliveryState::Acknowledged | DeliveryState::Disposed => false,
@@ -153,33 +117,25 @@ impl DelegatedTask {
     }
 }
 
-/// A task as the parent's tools and viewports read it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DelegatedTaskView {
     #[serde(flatten)]
     pub task: DelegatedTask,
     pub cohort: CohortDisposition,
-    /// Its device can't be reached now: what is shown is the last heard.
     pub unreachable: bool,
 }
-
-// ---- the parent's wake ------------------------------------------------------
 
 const PREFIX: &str = "[Zeron delegated ";
 const QUOTED: &str = "[Quoted Zeron delegated ";
 
-/// What a wake message says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WakeKind {
-    /// Tasks settled.
     Results,
-    /// A child asks something its parent may answer.
     Question,
 }
 
-/// One child a wake message is about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WakeItem {
@@ -191,19 +147,15 @@ pub struct WakeItem {
     pub status: DelegatedStatus,
 }
 
-/// A wake message's head, as transcripts show it (a compact row, never the
-/// person's bubble).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WakeNotice {
     pub kind: WakeKind,
     pub tasks: Vec<WakeItem>,
-    /// Tasks the parent still waits on.
     #[serde(default)]
     pub open: usize,
 }
 
-/// A wake message: the notice a transcript reads, then what the agent does.
 pub fn wake_message(notice: &WakeNotice, body: &str) -> String {
     let kind = match notice.kind {
         WakeKind::Results => "results",
@@ -213,57 +165,40 @@ pub fn wake_message(notice: &WakeNotice, body: &str) -> String {
     format!("{PREFIX}{kind} {head}]\n\n{}", quote_wakes(body))
 }
 
-/// Split a wake message into its notice and the body under it. `None` for
-/// anything else.
 pub fn wake_notice(text: &str) -> Option<(WakeNotice, &str)> {
     let rest = text.strip_prefix(PREFIX)?;
     let (_, rest) = rest.split_once(' ')?;
-    // (Serialized JSON holds no raw line break, so the first is the head's.)
     let (head, body) = rest.split_once("]\n\n")?;
     Some((serde_json::from_str(head).ok()?, body))
 }
 
-/// `text` with any wake head in it marked as quoted: only Zeron wakes a chat.
 pub fn quote_wakes(text: &str) -> String {
     text.replace(PREFIX, QUOTED)
 }
 
-/// A child's words inside a wake message, where nothing in them can end the
-/// block they sit in.
 pub fn quoted_result(text: &str) -> String {
     quote_wakes(&crate::agent_messages::quote_headers(text))
         .replace("</result>", "<\\/result>")
         .replace("<result", "<\\result")
 }
 
-// ---- what a call starts -------------------------------------------------------
-
-/// One chat a Zeron call starts (or messages), as its arguments say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delegating {
-    /// What it's called: its title, else its prompt's first line.
     pub title: Option<String>,
-    /// The agent asked for, when one was.
     pub harness: Option<String>,
-    /// The chat messaged, as the call named it ([`DelegatingKind::Message`]).
     pub chat: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DelegatingKind {
-    /// Subagents started.
     Subagents,
-    /// A side chat or a standalone chat, or several kinds at once.
     Chats,
-    /// Messages to chats already there.
     Message,
 }
 
-/// The Zeron tool `call` is, and its arguments.
 fn zeron_tool(call: &crate::ToolCall) -> Option<(&str, Option<&serde_json::Value>)> {
     match call {
         crate::ToolCall::Mcp { server, tool, input } if server == "zeron" => Some((tool, input.as_ref())),
-        // (Drivers that don't split an MCP tool's name.)
         crate::ToolCall::Unknown { name, input } => ["mcp__zeron__", "zeron__", "zeron.", "zeron/"]
             .iter()
             .find_map(|prefix| name.strip_prefix(prefix))
@@ -272,8 +207,6 @@ fn zeron_tool(call: &crate::ToolCall) -> Option<(&str, Option<&serde_json::Value
     }
 }
 
-/// What a `create_chat(s)` or `send_message(s)` call starts. `None` for any
-/// other call, and until its arguments have come.
 pub fn delegating(call: &crate::ToolCall) -> Option<(DelegatingKind, Vec<Delegating>)> {
     let (tool, input) = zeron_tool(call)?;
     let input = input?;
@@ -293,7 +226,6 @@ pub fn delegating(call: &crate::ToolCall) -> Option<(DelegatingKind, Vec<Delegat
         return None;
     }
     let kind = if tool.starts_with("send") {
-        // (Named before its text: an empty recipient is arguments still coming.)
         if requests.iter().any(|args| text(args, "chat").is_none()) {
             return None;
         }
@@ -321,8 +253,6 @@ pub fn delegating(call: &crate::ToolCall) -> Option<(DelegatingKind, Vec<Delegat
     Some((kind, started))
 }
 
-/// The slice of a [`delegating`] call's arguments a transcript keeps: whom it
-/// starts or messages, never what it tells them. `None` for any other call.
 pub fn badge(call: &crate::ToolCall) -> Option<serde_json::Value> {
     const KEPT: [&str; 4] = ["title", "harness", "kind", "chat"];
     delegating(call)?;
@@ -345,9 +275,6 @@ pub fn badge(call: &crate::ToolCall) -> Option<serde_json::Value> {
     })
 }
 
-/// The chats a [`delegating`] call's result names: one per request, in order,
-/// empty where one failed. However the harness wraps an MCP result (its JSON,
-/// or its content blocks).
 pub fn result_chats(output: &str) -> Vec<String> {
     fn walk(value: &serde_json::Value, depth: u8) -> Option<Vec<String>> {
         let id = |v: &serde_json::Value| v.get("chatId").and_then(serde_json::Value::as_str).map(str::to_owned);
@@ -377,7 +304,6 @@ pub fn result_chats(output: &str) -> Vec<String> {
     }
     let trimmed = output.trim();
     let parsed = serde_json::from_str(trimmed).or_else(|error| {
-        // (A harness may lead or trail the JSON with words of its own.)
         match (trimmed.find('{'), trimmed.rfind('}')) {
             (Some(from), Some(to)) if from < to => serde_json::from_str(&trimmed[from..=to]),
             _ => Err(error),
@@ -389,10 +315,6 @@ pub fn result_chats(output: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-// ---- blocking waits ---------------------------------------------------------
-
-/// Whether `call` is one of Zeron's tools blocking its turn on another chat:
-/// `wait_for_turn`, or a create or send asked to wait.
 pub fn is_blocking_wait(call: &crate::ToolCall) -> bool {
     let Some((tool, input)) = zeron_tool(call) else {
         return false;
@@ -505,7 +427,6 @@ mod tests {
         ] });
         assert_eq!(result_chats(&one.to_string()), ["c1"]);
         assert_eq!(result_chats(&many.to_string()), ["c1", ""]);
-        // As other harnesses hand an MCP result back.
         let blocks = serde_json::json!({ "content": [{ "type": "text", "text": many.to_string() }] });
         assert_eq!(result_chats(&blocks.to_string()), ["c1", ""]);
         let list = serde_json::json!([{ "type": "text", "text": one.to_string() }]);

@@ -1,17 +1,3 @@
-//! Managed external MCP server coordinator.
-//!
-//! Coordinates:
-//! - Built-in official remote MCP server presets ([`presets`])
-//! - Local-only atomic `0600` store ([`local_store`])
-//! - Vault Connections client + Ed25519 device enrollment/grant signing ([`vault_client`])
-//! - Standards-compliant OAuth 2.1 + PKCE `S256` + RFC 7591 DCR client ([`oauth`])
-//! - Loopback MCP Gateway implementing [`zeron_mcp::http::ExternalMcpProxy`] ([`gateway`])
-//! - All 10 managed MCP server RPC methods (`WatchMcpServers`, `ListMcpServers`,
-//!   `UpsertMcpServer`, `SetMcpServerEnabled`, `DeleteMcpServer`, `StartMcpAuth`,
-//!   `PollMcpAuth`, `CancelMcpAuth`, `DisconnectMcpAuth`, `RefreshMcpServers`)
-//! - Agent run `extra_mcp` stamping (dual-transport HTTP + `mcp-proxy` fallback
-//!   for remote servers, direct stdio for local stdio servers).
-
 pub mod gateway;
 pub mod local_store;
 pub mod oauth;
@@ -51,17 +37,13 @@ use self::vault_client::{
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const RESERVED_SERVER_ID: &str = "zeron";
 const MAX_SERVER_ID_LEN: usize = 64;
-/// The longest account name (it rides into agents' tool names, slugged).
 const MAX_ACCOUNT_LABEL_LEN: usize = 40;
-/// The longest name agents see a server by: their tool names are
-/// `mcp__{name}__{tool}` and some cap those at 64.
 const MAX_AGENT_NAME_LEN: usize = 32;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// RPC methods handled by [`McpServers`].
 pub fn handles(method: &str) -> bool {
     matches!(
         method,
@@ -81,7 +63,6 @@ pub fn handles(method: &str) -> bool {
     )
 }
 
-/// Resolved upstream target and auth headers for [`McpGateway`].
 #[derive(Clone)]
 pub struct ResolvedUpstream {
     pub url: String,
@@ -99,8 +80,6 @@ impl std::fmt::Debug for ResolvedUpstream {
     }
 }
 
-/// In-memory OAuth client override remembered between `UpsertMcpServer` and
-/// `StartMcpAuth` for Vault-backed servers (before tokens exist).
 #[derive(Clone, Default)]
 struct OAuthClientOverride {
     client_id: Option<String>,
@@ -114,13 +93,9 @@ struct VaultState {
     connections: Vec<VaultConnectionView>,
 }
 
-/// How old the vault's connection list may be when a run starts before it's
-/// listed again (see [`McpServers::refresh_for_run`]).
 const RUN_REFRESH_AGE: Duration = Duration::from_secs(30);
-/// The longest a run waits for that listing.
 const RUN_REFRESH_WAIT: Duration = Duration::from_secs(3);
 
-/// Coordinator for managed external MCP servers across Local and Vault storage.
 pub struct McpServers {
     scope: WorkspaceScope,
     org_id: String,
@@ -135,30 +110,14 @@ pub struct McpServers {
     oauth_overrides: Mutex<HashMap<String, OAuthClientOverride>>,
     http: reqwest::Client,
     snapshot_tx: watch::Sender<McpServersSnapshot>,
-    /// When the vault's connections were last listed: a run on this device
-    /// lists them again once this is older than [`RUN_REFRESH_AGE`], so a
-    /// server added, removed or switched on another device reaches it.
     vault_listed_at: Mutex<Option<Instant>>,
-    /// One listing at a time for runs starting together.
     run_refresh: tokio::sync::Mutex<()>,
-    /// Changes agents asked for, waiting for the person here (`requests`).
     requests: Mutex<Vec<zeron_proto::McpRequestView>>,
-    /// Those being answered now (`requests`).
     answering: Mutex<std::collections::HashSet<String>>,
-    /// This device's windows following the servers: who a request can ask.
     windows: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl McpServers {
-    /// Construct the MCP servers manager for `profile` + `data_dir`.
-    ///
-    /// - In [`WorkspaceScope::Local`], stores all servers in
-    ///   `{profile.store_root}/mcp-servers.json` and never talks to Vault.
-    /// - In [`WorkspaceScope::Synced`] / [`WorkspaceScope::Development`],
-    ///   stores stdio and `local_only` servers in
-    ///   `{data_dir}/mcp-local-servers.json` and configures a lazy laptop
-    ///   [`VaultClient`] when `edge` is provided (Cloud runners switch to their
-    ///   [`crate::runner::RunnerIdentity`] when [`Self::attach_auth`] runs).
     pub fn new(
         profile: &EngineProfile,
         data_dir: &Path,
@@ -221,8 +180,6 @@ impl McpServers {
         manager
     }
 
-    /// Construct a manager with an explicit [`VaultClient`] (for tests or
-    /// custom wiring).
     pub fn with_vault_client(
         profile: &EngineProfile,
         data_dir: &Path,
@@ -261,10 +218,6 @@ impl McpServers {
         manager
     }
 
-    /// Wire [`Auth`] once attached to [`crate::EngineCore`]: Cloud runners use
-    /// their enrolled [`crate::runner::RunnerIdentity`] for Vault grant signing;
-    /// signed-in desktop/headless runtimes ensure a laptop [`VaultClient`] is
-    /// configured and trigger a best-effort Vault refresh.
     pub fn attach_auth(self: &Arc<Self>, auth: Auth) {
         if self.scope == WorkspaceScope::Local {
             return;
@@ -319,23 +272,18 @@ impl McpServers {
         }
     }
 
-    /// Build the [`zeron_mcp::http::ExternalMcpProxy`] gateway backed by this
-    /// manager.
     pub fn gateway(self: &Arc<Self>) -> Arc<dyn zeron_mcp::http::ExternalMcpProxy> {
         Arc::new(McpGateway::new(self.clone()))
     }
 
-    /// Subscribe to live [`McpServersSnapshot`] updates.
     pub fn watch_snapshot(&self) -> watch::Receiver<McpServersSnapshot> {
         self.snapshot_tx.subscribe()
     }
 
-    /// Current [`McpServersSnapshot`].
     pub fn snapshot(&self) -> McpServersSnapshot {
         self.build_snapshot()
     }
 
-    /// Cancel any pending interactive OAuth flows on engine shutdown.
     pub fn shutdown(&self) {
         self.oauth_flows.shutdown();
     }
@@ -366,11 +314,6 @@ impl McpServers {
         });
     }
 
-    /// Before a run: the vault's connections listed again if the last
-    /// listing is older than [`RUN_REFRESH_AGE`] (another device may have
-    /// added, removed or switched a server since), waiting at most
-    /// [`RUN_REFRESH_WAIT`]; past that, or offline, the run takes what's
-    /// known. Runs starting together share one listing.
     pub async fn refresh_for_run(&self) {
         if self.vault_client_raw().is_none() {
             return;
@@ -388,8 +331,6 @@ impl McpServers {
         }
     }
 
-    /// Refresh Vault-backed MCP connections (best-effort when offline) and
-    /// republish the merged snapshot.
     pub async fn refresh(&self) -> McpServersSnapshot {
         if let Some(client) = self.vault_client_raw() {
             match client.list_connections().await {
@@ -445,7 +386,6 @@ impl McpServers {
             }
         }
 
-        // A service's accounts together, by their names.
         servers.sort_by(|a, b| {
             a.name
                 .to_ascii_lowercase()
@@ -527,7 +467,6 @@ impl McpServers {
         }
     }
 
-    /// Resolve upstream URL and auth headers for [`McpGateway`].
     pub async fn resolve_upstream(
         &self,
         server_id: &str,
@@ -578,16 +517,6 @@ impl McpServers {
         }
     }
 
-    /// Construct [`McpServer`] entries to stamp into `RunRequest.extra_mcp`
-    /// for an agent run.
-    ///
-    /// - Remote (`Http` / `Sse`) servers that are enabled and ready (`Connected`
-    ///   or `auth_kind == None`) get dual-transport configs pointing at the
-    ///   loopback MCP Gateway (`endpoint.server_url(&id)`) with
-    ///   `Authorization: Bearer {grant_token}` AND fallback `mcp-proxy` stdio
-    ///   command (`ZERON_MCP_URL`, `ZERON_MCP_TOKEN`).
-    /// - Local (`Stdio`) servers that are enabled get direct stdio configs.
-    /// - Never emits a server named `"zeron"`.
     pub fn extra_mcp_servers(
         &self,
         endpoint: Option<&zeron_mcp::http::McpHttpServer>,
@@ -600,7 +529,6 @@ impl McpServers {
         let proxy_cmd = crate::managed::mcp_executable()
             .and_then(|p| p.to_str().map(str::to_owned))
             .unwrap_or_default();
-        // Each by the name agents know it by (`linear_work`), reached by its id.
         let agent_names: HashMap<String, String> = self
             .build_snapshot()
             .servers
@@ -615,7 +543,6 @@ impl McpServers {
                 .unwrap_or_else(|| id.to_owned())
         };
 
-        // 1. Vault-backed remote servers (always HTTP/SSE).
         let vault_views: Vec<McpServerView> = {
             let state = lock(&self.vault);
             if state.client.is_some() && !state.disabled {
@@ -641,7 +568,6 @@ impl McpServers {
             }
         }
 
-        // 2. Local servers (both Stdio and local-only Http/Sse).
         for server in self.local_store.list_raw() {
             if !server.enabled {
                 continue;
@@ -677,9 +603,6 @@ impl McpServers {
             }
         }
 
-        // What each run gets, and what it can't (no endpoint or grant: a
-        // remote server can't reach its gateway), so a missing tool is
-        // explained in the log.
         let names: Vec<&str> = out.iter().map(|s| s.name.as_str()).collect();
         tracing::info!(
             servers = ?names,
@@ -690,7 +613,6 @@ impl McpServers {
         out
     }
 
-    /// Dispatch any of the 10 managed MCP server RPC methods.
     pub async fn handle_rpc(
         self: &Arc<Self>,
         method: &str,
@@ -785,8 +707,6 @@ impl McpServers {
         }
     }
 
-    /// The snapshot, followed by `caller`; this device's own window counted
-    /// while it does (it's whom a request asks).
     fn watch_stream(&self, caller: zeron_rpc::Caller) -> BoxStream<'static, Value> {
         let rx = self.snapshot_tx.subscribe();
         let window = caller.is_local().then(|| Window::open(&self.windows));
@@ -803,7 +723,6 @@ impl McpServers {
         ))
     }
 
-    /// Create or update an MCP server in Vault or Local storage.
     pub async fn upsert_server(
         &self,
         req: UpsertMcpServerRequest,
@@ -879,8 +798,6 @@ impl McpServers {
                     return Err("MCP server URL must use http:// or https://".into());
                 }
 
-                // Moved to another origin: a sign-in under way was to the old
-                // one, as was the app (client) the person gave for it.
                 let was = self
                     .get_vault_cached(&id)
                     .map(|c| c.url)
@@ -890,8 +807,6 @@ impl McpServers {
                     lock(&self.oauth_overrides).remove(&id);
                 }
 
-                // Decide storage: Vault when available, not marked local_only,
-                // and URL is HTTPS (Vault rejects non-HTTPS URLs).
                 let vault = if !req.local_only && scheme == "https" {
                     self.vault_client()
                 } else {
@@ -901,14 +816,11 @@ impl McpServers {
                 if let Some(vault) = vault {
                     self.upsert_vault_server(&vault, &id, name, &raw_url, req)
                         .await?;
-                    // If the server previously lived in local_store, remove the local copy.
                     let _ = self.local_store.delete(&id);
                     return Ok(self.publish_snapshot());
                 }
 
                 self.upsert_local_remote_server(&id, name, &raw_url, req)?;
-                // If it previously lived in Vault and caller switched it to local_only,
-                // remove from Vault best-effort.
                 if let Some(vault) = self.vault_client()
                     && self.get_vault_cached(&id).is_some()
                 {
@@ -939,7 +851,6 @@ impl McpServers {
             McpAuthKind::Bearer | McpAuthKind::Headers => "headers",
         };
 
-        // Remember custom OAuth client overrides for a subsequent StartMcpAuth.
         if req.auth_kind == McpAuthKind::OAuth {
             let has_override = req.oauth_client_id.as_deref().is_some_and(|s| !s.trim().is_empty())
                 || req.oauth_client_secret.as_deref().is_some_and(|s| !s.is_empty())
@@ -960,9 +871,6 @@ impl McpServers {
 
         let new_material = build_vault_static_material(&req)?;
 
-        // Vault PUT clears stored envelope when `material` is omitted. If we
-        // are updating an existing Vault server with the same authKind and no
-        // new credentials were provided, use PATCH to preserve existing tokens!
         if let Some(existing) = self.get_vault_cached(id)
             && existing.auth_kind == target_vault_auth_kind
             && new_material.is_none()
@@ -1033,8 +941,6 @@ impl McpServers {
     ) -> Result<(), String> {
         let label = requested_account_label(&req)?;
         let existing = self.local_store.get(id);
-        // (What it was given is for where it was: moved to another origin,
-        // it's asked for again.)
         let same_place = existing.as_ref().is_some_and(|e| {
             let origin = e.url.as_deref().and_then(gateway::url_origin);
             origin.is_some() && origin == gateway::url_origin(url)
@@ -1129,7 +1035,6 @@ impl McpServers {
             oauth_client_secret,
             oauth_scopes,
             enabled,
-            // (The person's name for the account: kept whatever its sign-in.)
             account_label: match label {
                 Some(set) => set,
                 None => existing.as_ref().and_then(|e| e.account_label.clone()),
@@ -1190,7 +1095,6 @@ impl McpServers {
         Err("could not allocate a unique MCP server id".into())
     }
 
-    /// Enable or disable an MCP server by id.
     pub async fn set_server_enabled(
         &self,
         id: &str,
@@ -1216,7 +1120,6 @@ impl McpServers {
         Err(format!("MCP server '{id}' not found"))
     }
 
-    /// Delete an MCP server by id.
     pub async fn delete_server(&self, id: &str) -> Result<McpServersSnapshot, String> {
         let id = strip_mcp_prefix(id.trim());
         self.oauth_flows.cancel_for_server(id);
@@ -1244,7 +1147,6 @@ impl McpServers {
         Ok(self.publish_snapshot())
     }
 
-    /// Disconnect stored credentials for an MCP server while keeping its config.
     pub async fn disconnect_auth(&self, id: &str) -> Result<McpServersSnapshot, String> {
         let id = strip_mcp_prefix(id.trim());
         self.oauth_flows.cancel_for_server(id);
@@ -1261,7 +1163,6 @@ impl McpServers {
         Err(format!("MCP server '{id}' not found"))
     }
 
-    /// Start an interactive OAuth 2.1 + PKCE + DCR flow for server `req.id`.
     pub async fn start_auth(
         self: &Arc<Self>,
         req: StartMcpAuthRequest,
@@ -1425,7 +1326,6 @@ impl McpServers {
     }
 }
 
-/// A window of this device's following the servers, while it does.
 struct Window(Arc<std::sync::atomic::AtomicUsize>);
 
 impl Window {
@@ -1441,10 +1341,6 @@ impl Drop for Window {
     }
 }
 
-/// The snapshot as `caller` may have it. This device's own app sees it
-/// whole. An agent or another device sees where a server is, never a key
-/// its address or its command's arguments may hold; and another device none
-/// of what agents asked for here, which only a window here answers.
 fn shown_to(caller: &zeron_rpc::Caller, mut snapshot: McpServersSnapshot) -> McpServersSnapshot {
     if caller.is_local() {
         return snapshot;
@@ -1564,8 +1460,6 @@ fn validate_server_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `input` as a part of an agent-facing server name: lower-case ASCII
-/// letters and digits, `_` between words, at most `max` long.
 fn agent_slug(input: &str, max: usize) -> String {
     let mut out = String::new();
     for ch in input.chars() {
@@ -1583,12 +1477,6 @@ fn agent_slug(input: &str, max: usize) -> String {
     out
 }
 
-/// Each server's `agent_name`, the name agents see it by, from the list as
-/// sorted (a service's accounts together). A service is a preset's, else a
-/// name's: two custom servers of one name are two accounts of it. One
-/// account goes by the service's name (`linear`); several by it and each's
-/// account name (`linear_work`), or its place among them when it has none
-/// (`linear_2`). Never `zeron` (Zeron's own server), never two alike.
 fn assign_agent_names(servers: &mut [McpServerView]) {
     const SERVICE_MAX: usize = 20;
     let service = |v: &McpServerView| {
@@ -1642,8 +1530,6 @@ fn assign_agent_names(servers: &mut [McpServerView]) {
     }
 }
 
-/// The account name a request asks for: `None` to keep the one there is,
-/// `Some(None)` to clear it, `Some(Some(name))` to set it.
 fn requested_account_label(req: &UpsertMcpServerRequest) -> Result<Option<Option<String>>, String> {
     let Some(raw) = req.account_label.as_deref() else {
         return Ok(None);
@@ -1734,7 +1620,6 @@ mod tests {
         assert!(!rx.borrow().vault_available);
         assert_eq!(rx.borrow().presets.len(), 10);
 
-        // Upsert bearer remote server via RPC
         let reply = mgr
             .handle_rpc(
                 methods::UPSERT_MCP_SERVER,
@@ -1758,14 +1643,11 @@ mod tests {
         assert_eq!(view.id, "linear");
         assert_eq!(view.status, McpServerStatus::Connected);
         assert_eq!(view.header_keys, vec!["Authorization".to_owned()]);
-        // Never leak bearer token in serialized snapshot
         assert!(!serde_json::to_string(&snap).unwrap().contains("lin_secret_tok"));
 
-        // Watch notified
         rx.changed().await.unwrap();
         assert_eq!(rx.borrow().servers.len(), 1);
 
-        // Disable
         let _ = mgr
             .handle_rpc(
                 methods::SET_MCP_SERVER_ENABLED,
@@ -1775,7 +1657,6 @@ mod tests {
             .unwrap();
         assert_eq!(mgr.snapshot().servers[0].status, McpServerStatus::Disabled);
 
-        // Disconnect auth
         let _ = mgr
             .handle_rpc(
                 methods::SET_MCP_SERVER_ENABLED,
@@ -1792,7 +1673,6 @@ mod tests {
             .unwrap();
         assert_eq!(mgr.snapshot().servers[0].status, McpServerStatus::NeedsAuth);
 
-        // Delete
         let _ = mgr
             .handle_rpc(
                 methods::DELETE_MCP_SERVER,
@@ -1802,7 +1682,6 @@ mod tests {
             .unwrap();
         assert!(mgr.snapshot().servers.is_empty());
 
-        // Reject reserved "zeron" id
         let err = mgr
             .handle_rpc(
                 methods::UPSERT_MCP_SERVER,
@@ -1822,7 +1701,6 @@ mod tests {
     async fn extra_mcp_servers_stamps_dual_transport_remote_and_stdio_and_skips_unready() {
         let (_dir, mgr) = local_manager();
 
-        // 1. Enabled connected remote (no-auth)
         mgr.upsert_server(UpsertMcpServerRequest {
             id: Some("context7".into()),
             name: "Context7".into(),
@@ -1834,7 +1712,6 @@ mod tests {
         .await
         .unwrap();
 
-        // 2. Enabled OAuth remote WITHOUT tokens yet -> should be skipped
         mgr.upsert_server(UpsertMcpServerRequest {
             id: Some("slack".into()),
             name: "Slack".into(),
@@ -1846,7 +1723,6 @@ mod tests {
         .await
         .unwrap();
 
-        // 3. Disabled remote -> should be skipped
         mgr.upsert_server(UpsertMcpServerRequest {
             id: Some("disabled-srv".into()),
             name: "Disabled".into(),
@@ -1859,7 +1735,6 @@ mod tests {
         .await
         .unwrap();
 
-        // 4. Enabled stdio server -> direct stdio config
         mgr.upsert_server(UpsertMcpServerRequest {
             id: Some("local-tool".into()),
             name: "Local Tool".into(),
@@ -1903,7 +1778,6 @@ mod tests {
         );
         assert_eq!(remote.args, vec![crate::sessions::MCP_PROXY_SUBCOMMAND.to_owned()]);
 
-        // (By its name, as agents see it: "Local Tool".)
         let stdio = extra.iter().find(|s| s.name == "local_tool").unwrap();
         assert!(stdio.http.is_none());
         assert_eq!(stdio.command, "/usr/bin/my-mcp");
@@ -1950,8 +1824,6 @@ mod tests {
         Some((path, headers))
     }
 
-    /// A server's credentials go to its own origin: not on a redirect off
-    /// it, nor to where it's moved.
     #[tokio::test]
     async fn credentials_stay_with_the_server_they_were_given_for() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -2006,11 +1878,9 @@ mod tests {
                 .as_u16()
         };
         assert_eq!(send().await, 307, "the redirect off it is answered, not followed");
-        // One on its own origin is, with its key.
         mgr.upsert_server(upsert(format!("{base}/mcp"), BTreeMap::new())).await.unwrap();
         assert_eq!(send().await, 200);
         assert_eq!(*seen.lock().unwrap(), [format!("{base}/away the-key"), format!("{base}/mcp the-key"), format!("{base}/mcp/ the-key")]);
-        // Moved: the key isn't sent there, its name and state are kept.
         mgr.set_server_enabled("keyed", false).await.unwrap();
         mgr.upsert_server(upsert(format!("{other}/moved"), BTreeMap::new())).await.unwrap();
         let stored = mgr.local_store.get("keyed").unwrap();
@@ -2102,7 +1972,6 @@ mod tests {
         })
         .await
         .unwrap();
-        // Seed a non-expiring (by clock) but upstream-rejected access token + refresh token
         mgr.local_store
             .set_oauth_tokens(
                 "mock-oauth",
@@ -2123,7 +1992,6 @@ mod tests {
 
         let gateway = mgr.gateway();
 
-        // 1. JSON POST: hits stale token -> 401 -> refreshes once -> retries -> 200 OK
         let mut headers = hyper::HeaderMap::new();
         headers.insert("content-type", "application/json".parse().unwrap());
         headers.insert("accept", "application/json".parse().unwrap());
@@ -2146,7 +2014,6 @@ mod tests {
         assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
         assert_eq!(mcp_calls.load(Ordering::SeqCst), 2);
 
-        // 2. SSE GET: uses refreshed token directly (no extra refresh) and streams SSE
         let mut sse_headers = hyper::HeaderMap::new();
         sse_headers.insert("accept", "text/event-stream".parse().unwrap());
         let sse_resp = gateway
@@ -2168,7 +2035,6 @@ mod tests {
         assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
         assert_eq!(mcp_calls.load(Ordering::SeqCst), 3);
 
-        // Also verify real HTTP routing through McpHttpServer::bind_with_external
         let factory: ToolsFactory = Arc::new(|origin| {
             let client = zeron_rpc::memory_client(Arc::new(NoopRpc));
             Arc::new(zeron_mcp::Tools::new(Arc::new(
@@ -2181,7 +2047,6 @@ mod tests {
         let grant = ep.grant(zeron_mcp::Origin::default()).unwrap();
         let client = reqwest::Client::new();
 
-        // Missing grant token -> 401
         let unauth = client
             .post(ep.server_url("mock-oauth"))
             .header("content-type", "application/json")
@@ -2191,7 +2056,6 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-        // Valid grant token -> proxied through McpGateway -> upstream 200 OK
         let ok = client
             .post(ep.server_url("mock-oauth"))
             .bearer_auth(grant.token())
@@ -2209,7 +2073,6 @@ mod tests {
         let ok_text = ok.text().await.unwrap();
         assert!(ok_text.contains("\"tools\":[]"));
 
-        // Also verify watch stream emits initial snapshot
         let RpcReply::Stream(mut stream) = mgr
             .handle_rpc(methods::WATCH_MCP_SERVERS, serde_json::json!({}))
             .await
@@ -2405,7 +2268,6 @@ mod tests {
         assert!(mgr.snapshot().vault_available);
         assert_eq!(mgr.snapshot().storage, McpStorage::Vault);
 
-        // 1. Create bearer server -> PUT to Vault
         mgr.upsert_server(UpsertMcpServerRequest {
             id: Some("linear".into()),
             name: "Linear".into(),
@@ -2420,7 +2282,6 @@ mod tests {
         .unwrap();
         assert_eq!(put_count.load(Ordering::SeqCst), 1);
 
-        // 2. Rename without re-sending bearer token -> PATCH (preserves stored Vault material!)
         mgr.upsert_server(UpsertMcpServerRequest {
             id: Some("linear".into()),
             name: "Linear Prod".into(),
@@ -2437,7 +2298,6 @@ mod tests {
         assert_eq!(patch_count.load(Ordering::SeqCst), 1);
         assert_eq!(mgr.snapshot().servers[0].name, "Linear Prod");
 
-        // 3. Resolve upstream -> lazily enrolls laptop Ed25519 key + verifies Ed25519 grant signature
         let upstream = mgr.resolve_upstream("linear", false).await.unwrap();
         assert_eq!(upstream.url, "https://mcp.linear.app/mcp");
         assert_eq!(
@@ -2511,9 +2371,6 @@ mod tests {
         assert!(names.iter().all(|(_, n)| n.len() <= MAX_AGENT_NAME_LEN && !n.is_empty()));
     }
 
-    /// An account's name is the person's: kept through updates that don't
-    /// name it and through a change of sign-in, cleared only when asked, and
-    /// what agents tell two accounts apart by.
     #[tokio::test]
     async fn account_names_are_kept_and_tell_accounts_apart() {
         let (_dir, mgr) = local_manager();
@@ -2534,25 +2391,21 @@ mod tests {
             mgr.snapshot().servers.into_iter().find(|s| s.id == id).map(|s| s.agent_name).unwrap()
         };
 
-        // The first account: its service's name.
         mgr.upsert_server(linear(None, None)).await.unwrap();
         assert_eq!(agent_of(&mgr, "linear"), "linear");
 
-        // Another, named, and the first named too: each by its own.
         mgr.upsert_server(linear(Some("linear"), Some(" Work "))).await.unwrap();
         mgr.upsert_server(linear(None, Some("Personal"))).await.unwrap();
         assert_eq!(label_of(&mgr, "linear").as_deref(), Some("Work"));
         assert_eq!(agent_of(&mgr, "linear"), "linear_work");
         assert_eq!(agent_of(&mgr, "linear-2"), "linear_personal");
 
-        // An update that doesn't name it keeps the name, even with a new sign-in.
         let mut keyed = linear(Some("linear"), None);
         keyed.auth_kind = McpAuthKind::Bearer;
         keyed.bearer_token = Some("tok".into());
         mgr.upsert_server(keyed).await.unwrap();
         assert_eq!(label_of(&mgr, "linear").as_deref(), Some("Work"));
 
-        // Cleared when asked; refused when it can't be a name.
         let mut cleared = linear(Some("linear-2"), Some(""));
         cleared.enabled = Some(true);
         mgr.upsert_server(cleared).await.unwrap();
@@ -2560,7 +2413,6 @@ mod tests {
         assert!(mgr.upsert_server(linear(Some("linear-2"), Some("two\nlines"))).await.is_err());
         assert!(mgr.upsert_server(linear(Some("linear-2"), Some(&"x".repeat(41)))).await.is_err());
 
-        // A run gets each account by the name agents know it by, reached by its id.
         let factory: ToolsFactory = Arc::new(|origin| {
             let client = zeron_rpc::memory_client(Arc::new(NoopRpc));
             Arc::new(zeron_mcp::Tools::new(Arc::new(
@@ -2574,16 +2426,12 @@ mod tests {
         let route = |name: &str| {
             extra.iter().find(|s| s.name == name).and_then(|s| s.http.as_ref()).map(|h| h.url.clone())
         };
-        // (The keyed one has no key stored in this local test: only Personal is ready.)
         assert_eq!(route("linear_personal"), Some(ep.server_url("linear-2")));
     }
 
-    /// A run lists the vault's servers again once its list is stale, and only
-    /// then: a server connected on another device reaches this one's runs.
     #[tokio::test]
     async fn runs_relist_the_vaults_servers_once_stale() {
         let lists = Arc::new(AtomicUsize::new(0));
-        // The vault's servers: Linear, then Context7 too (added elsewhere).
         let with_context7 = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -2642,19 +2490,16 @@ mod tests {
             out
         };
 
-        // A run with no list yet: listed (the start's own listing may be it).
         mgr.refresh_for_run().await;
         assert_eq!(names(&mgr), ["linear"]);
         let listed = lists.load(Ordering::SeqCst);
         assert!(listed >= 1);
 
-        // Another run within the age: no listing.
         with_context7.store(true, Ordering::SeqCst);
         mgr.refresh_for_run().await;
         assert_eq!(lists.load(Ordering::SeqCst), listed);
         assert_eq!(names(&mgr), ["linear"]);
 
-        // Past the age: listed again, and Context7 (added elsewhere) is there.
         *lock(&mgr.vault_listed_at) = Some(Instant::now() - RUN_REFRESH_AGE - Duration::from_secs(1));
         mgr.refresh_for_run().await;
         assert_eq!(lists.load(Ordering::SeqCst), listed + 1);

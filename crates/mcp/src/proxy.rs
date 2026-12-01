@@ -1,18 +1,3 @@
-//! `mcp-proxy`: Zeron's MCP tools on stdio for an agent that only speaks
-//! stdio MCP, forwarded to the engine's own HTTP endpoint ([`crate::http`]).
-//!
-//! It is what an agent's run starts in place of a whole `zeron mcp` server:
-//! no async runtime, no engine client, no state beyond the calls in flight —
-//! std only, a thread per call — so it stays a couple of MB resident. Each
-//! line from the agent is POSTed on its own connection with the run's token
-//! (`ZERON_MCP_TOKEN`) to `ZERON_MCP_URL`; whatever comes back (one JSON
-//! object, or an SSE stream of progress and then the response) is written
-//! back as lines. Once the agent has initialized, a `subscriptions/listen`
-//! stream brings tool-list changes, as the stdio server sent them.
-//!
-//! A call the endpoint can't take (the engine restarted and the run's token
-//! went with it) is answered with an error, never left hanging.
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
@@ -20,7 +5,6 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-/// The modern revision the change stream is opened with.
 const LISTEN_VERSION: &str = "2026-07-28";
 
 #[derive(Clone)]
@@ -41,7 +25,6 @@ impl Endpoint {
         Self::parse(&url, token)
     }
 
-    /// `http://host:port/path` — loopback only.
     fn parse(url: &str, token: String) -> anyhow::Result<Self> {
         let rest = url
             .strip_prefix("http://")
@@ -65,12 +48,10 @@ impl Endpoint {
         })
     }
 
-    /// Only Zeron's own `/mcp` endpoint serves 2026 `subscriptions/listen`.
     fn should_listen_for_changes(&self) -> bool {
         self.path == "/mcp"
     }
 
-    /// POST `body`; the response's status, content type and body reader.
     fn post(&self, body: &str, extra: &[(&str, String)]) -> std::io::Result<Reply> {
         let mut stream = TcpStream::connect((self.host.as_str(), self.port))?;
         let _ = stream.set_nodelay(true);
@@ -173,7 +154,6 @@ fn read_reply(stream: TcpStream) -> std::io::Result<Reply> {
     })
 }
 
-/// A `Transfer-Encoding: chunked` body, decoded.
 struct Chunked<R> {
     inner: R,
     left: usize,
@@ -187,7 +167,6 @@ impl<R: BufRead> Read for Chunked<R> {
         }
         if self.left == 0 {
             let mut size = String::new();
-            // The CRLF ending the previous chunk, then the size line.
             loop {
                 size.clear();
                 if self.inner.read_line(&mut size)? == 0 {
@@ -216,7 +195,6 @@ impl<R: BufRead> Read for Chunked<R> {
     }
 }
 
-/// Every JSON-RPC message in a reply, in order, to `each`.
 fn messages(reply: Reply, mut each: impl FnMut(Value)) -> std::io::Result<()> {
     let mut body = reply.body;
     if !reply.event_stream {
@@ -227,8 +205,6 @@ fn messages(reply: Reply, mut each: impl FnMut(Value)) -> std::io::Result<()> {
         }
         return Ok(());
     }
-    // SSE: `data:` lines make an event; a blank line ends it; `:` lines are
-    // comments (keep-alives).
     let mut data = String::new();
     let mut line = String::new();
     loop {
@@ -265,7 +241,6 @@ fn failure(id: Value, message: String) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": message } })
 }
 
-/// Forward one request; its reply (or an error) goes to `out`.
 fn forward_request(endpoint: &Endpoint, out: &Out, id: Value, line: &str) {
     let mut answered = false;
     let result = endpoint.post(line, &[]).and_then(|reply| {
@@ -288,8 +263,6 @@ fn forward_request(endpoint: &Endpoint, out: &Out, id: Value, line: &str) {
     }
 }
 
-/// Tool-list changes, while the agent runs: a `subscriptions/listen`
-/// stream, reopened when it drops, until the endpoint refuses the token.
 fn listen_for_changes(endpoint: Endpoint, out: Out) {
     let body = json!({
         "jsonrpc": "2.0",
@@ -318,7 +291,6 @@ fn listen_for_changes(endpoint: Endpoint, out: Out) {
                     if message.get("method").and_then(Value::as_str)
                         == Some("notifications/tools/list_changed")
                     {
-                        // As the stdio server sent it: no subscription tag.
                         write_line(
                             &out,
                             &json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }),
@@ -326,7 +298,6 @@ fn listen_for_changes(endpoint: Endpoint, out: Out) {
                     }
                 });
             }
-            // The run is over (or never was): nothing more will change.
             Ok(reply) if reply.status == 401 || reply.status == 403 => return,
             _ => {}
         }
@@ -335,7 +306,6 @@ fn listen_for_changes(endpoint: Endpoint, out: Out) {
     }
 }
 
-/// Run until stdin closes.
 pub fn run() -> anyhow::Result<()> {
     let endpoint = Endpoint::from_env()?;
     let out: Out = Arc::new(Mutex::new(std::io::stdout()));
@@ -381,12 +351,10 @@ pub fn run() -> anyhow::Result<()> {
                     let listen = endpoint.clone();
                     std::thread::spawn(move || listen_for_changes(listen, out));
                 }
-                // Cancels and the like: the endpoint answers 202.
                 std::thread::spawn(move || {
                     let _ = endpoint.post(&body, &[]).map(|reply| messages(reply, |_| {}));
                 });
             }
-            // A response to a server request: the endpoint sends none.
             _ => {}
         }
     }
@@ -450,7 +418,6 @@ mod tests {
                 let mut line = String::new();
                 let mut content_length = 0usize;
                 let mut incoming_sid = None;
-                // Request line
                 reader.read_line(&mut line).unwrap();
                 loop {
                     line.clear();
@@ -497,7 +464,6 @@ mod tests {
             "tok".into(),
         )
         .unwrap();
-        // Cloned endpoints share the tracked session id, as spawned threads do.
         let cloned = endpoint.clone();
 
         let r1 = endpoint.post(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#, &[]).unwrap();

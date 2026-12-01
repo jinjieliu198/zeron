@@ -73,7 +73,6 @@ describe("VaultConnections CRUD, views & encryption", () => {
   it("supports CRUD, kind filtering, partial updates, disconnectAuth, delete, and never leaks secrets", async () => {
     const { userId, caller, device } = await setup();
 
-    // 1. Public/no-auth MCP connection
     const noAuth = value(
       await vault().putConnection(caller, "mcp:docs", {
         name: "Public Docs",
@@ -95,7 +94,6 @@ describe("VaultConnections CRUD, views & encryption", () => {
       authorizedDevices: ["*"]
     });
 
-    // 2. Headers-auth plugin connection
     const headerSecret = "Bearer SECRET_HEADER_VALUE_9999";
     const apiKeySecret = "x-api-SECRET_KEY_8888";
     const plugin = value(
@@ -128,7 +126,6 @@ describe("VaultConnections CRUD, views & encryption", () => {
       authorizedDevices: ["*"]
     });
 
-    // 3. OAuth connection without material -> needs_auth
     const pending = value(
       await vault().putConnection(caller, "mcp:github", {
         name: "GitHub MCP",
@@ -140,7 +137,6 @@ describe("VaultConnections CRUD, views & encryption", () => {
     expect(pending.status).toBe("needs_auth");
     expect(pending.scopes).toEqual(["repo", "read:user"]);
 
-    // List all & filter by kind
     const all = value(await vault().listConnections(caller));
     expect(all.disabled).toBe(false);
     expect(all.connections.map((c) => c.id).sort()).toEqual(["mcp:docs", "mcp:github", "plugin:linear"]);
@@ -151,7 +147,6 @@ describe("VaultConnections CRUD, views & encryption", () => {
     const onlyPlugin = value(await vault().listConnections(caller, "plugin"));
     expect(onlyPlugin.connections.map((c) => c.id)).toEqual(["plugin:linear"]);
 
-    // Partial update preserves sealed material and clears accountLabel when null
     const updated = value(
       await vault().updateConnection(caller, "plugin:linear", {
         name: "Linear Prod",
@@ -164,7 +159,6 @@ describe("VaultConnections CRUD, views & encryption", () => {
     expect(updated.authorizedDevices).toEqual([device.deviceId]);
     expect(updated.headerKeys).toEqual(["Authorization", "X-API-Key"]);
 
-    // Grant works after update with original sealed headers intact
     const grant = value(await vault().grantConnection(caller, await signedConnGrant(device, userId, "plugin:linear")));
     expect(grant).toEqual({
       id: "plugin:linear",
@@ -174,7 +168,6 @@ describe("VaultConnections CRUD, views & encryption", () => {
       generation: 2
     });
 
-    // No-auth grant returns empty headers
     const docsGrant = value(await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:docs")));
     expect(docsGrant).toEqual({
       id: "mcp:docs",
@@ -184,7 +177,6 @@ describe("VaultConnections CRUD, views & encryption", () => {
       generation: 1
     });
 
-    // Secrets never appear in views, audit log, or SQLite storage
     const audit = value(await devicesStub(env, userId).auditLog(userId));
     const surfaces: Record<string, string> = {
       list: JSON.stringify(all),
@@ -198,7 +190,6 @@ describe("VaultConnections CRUD, views & encryption", () => {
       expect(text.includes(apiKeySecret), `${surface} leaked apiKeySecret`).toBe(false);
     }
 
-    // disconnectConnectionAuth wipes envelope, sets needs_auth, keeps config
     const disconnected = value(await vault().disconnectConnectionAuth(caller, "plugin:linear"));
     expect(disconnected).toMatchObject({
       id: "plugin:linear",
@@ -213,7 +204,6 @@ describe("VaultConnections CRUD, views & encryption", () => {
       status: 409
     });
 
-    // deleteConnection removes row idempotently; recreating bumps generation (never repeats AAD)
     expect(value(await vault().deleteConnection(caller, "plugin:linear"))).toEqual({ deleted: true });
     expect(value(await vault().deleteConnection(caller, "plugin:linear"))).toEqual({ deleted: false });
     expect(await vault().grantConnection(caller, await signedConnGrant(device, userId, "plugin:linear"))).toMatchObject({
@@ -257,13 +247,11 @@ describe("VaultConnections CRUD, views & encryption", () => {
     expect(grant.headers).toEqual({ Authorization: "Bearer rotate-me" });
     expect(grant.generation).toBe(before.generation);
 
-    // Persisted re-wrapped under current KEK with same generation & AAD
     const after = (await storedConnection(userId, "mcp:rotate"))!;
     expect(after.generation).toBe(before.generation);
     expect(envelopeKid(after.envelope!)).toBe(current.current.kid);
     expect(await open(current, after.envelope!, aad)).toMatchObject({ rewrap: false });
 
-    // Copying Alice's envelope into Bob's DO fails AAD verification
     const bob = await setup();
     value(
       await vault().putConnection(bob.caller, "mcp:rotate", {
@@ -335,12 +323,10 @@ describe("VaultConnections grants, device authorization, runners & kill switches
       })
     );
 
-    // Runner listConnections filters to enabled + authorized (wildcard or parent match)
     const runnerList = value(await vault().listConnections(runner));
     expect(runnerList.disabled).toBe(false);
     expect(runnerList.connections.map((c) => c.id).sort()).toEqual(["mcp:all", "mcp:cloud-only"]);
 
-    // Runner cannot mutate connections
     expect(
       await vault().putConnection(runner, "mcp:evil", { name: "Evil", url: "https://evil.example.com/mcp", authKind: "none" })
     ).toMatchObject({ ok: false, error: "forbidden", status: 403 });
@@ -356,18 +342,15 @@ describe("VaultConnections grants, device authorization, runners & kill switches
       status: 403
     });
 
-    // Runner cannot draw grant for another device even with valid signature
     expect(
       await vault().grantConnection(runner, await signedConnGrant(laptop, userId, "mcp:laptop-only"))
     ).toMatchObject({ ok: false, error: "forbidden", status: 403 });
 
-    // Cloud child authorized via parent gets mcp:cloud-only via real VaultApi RPC
     const cloudGrant = value(
       await exports.VaultApi.grantConnection(runner, await signedConnGrant(cloudChild, userId, "mcp:cloud-only"))
     );
     expect(cloudGrant.headers).toEqual({ Authorization: "Bearer cloud" });
 
-    // Batch grant returns authorized grants and reports missing/unauthorized/disabled
     const batch = value(
       await vault().grantConnections(
         runner,
@@ -389,7 +372,6 @@ describe("VaultConnections grants, device authorization, runners & kill switches
       ])
     );
 
-    // Other laptop gets wildcard, denied laptop-only & cloud-only
     value(await vault().grantConnection(caller, await signedConnGrant(otherLaptop, userId, "mcp:all")));
     expect(await vault().grantConnection(caller, await signedConnGrant(otherLaptop, userId, "mcp:laptop-only"))).toMatchObject({
       ok: false,
@@ -426,7 +408,6 @@ describe("VaultConnections grants, device authorization, runners & kill switches
       })
     );
 
-    // Revoking parent blocks child grants AND runner listConnections
     value(await vault().revokeDevice(caller, cloudParentId));
     expect(await vault().grantConnection(runner, await signedConnGrant(cloudChild, userId, "mcp:one"))).toMatchObject({
       ok: false,
@@ -439,7 +420,6 @@ describe("VaultConnections grants, device authorization, runners & kill switches
       status: 403
     });
 
-    // Global kill switch -> 503 for everything
     const globalOff = vault({ VAULT_DISABLED: "1" });
     expect(await globalOff.listConnections(caller)).toMatchObject({ ok: false, error: "disabled", status: 503 });
     expect(await globalOff.grantConnection(caller, await signedConnGrant(laptop, userId, "mcp:one"))).toMatchObject({
@@ -448,7 +428,6 @@ describe("VaultConnections grants, device authorization, runners & kill switches
       status: 503
     });
 
-    // Per-user kill switch blocks grants, writes, and runner listing
     value(await vault().setDisabled(caller, true));
     expect(await vault().grantConnection(caller, await signedConnGrant(laptop, userId, "mcp:one"))).toMatchObject({
       ok: false,
@@ -465,7 +444,6 @@ describe("VaultConnections grants, device authorization, runners & kill switches
     });
     expect(await vault().listConnections(runner)).toMatchObject({ ok: false, error: "disabled", status: 403 });
 
-    // User listConnections reports disabled: true; disconnectConnectionAuth & deleteConnection still work!
     const whileDisabled = value(await vault().listConnections(caller));
     expect(whileDisabled.disabled).toBe(true);
     expect(whileDisabled.connections).toHaveLength(2);
@@ -481,7 +459,6 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
     const { userId, caller, device: laptop } = await setup("laptop");
     const cloud = await enroll(caller, "cloud");
 
-    // 1. Fresh token (1 hour left) -> no refresh
     value(
       await vault().putConnection(caller, "mcp:oauth", {
         name: "OAuth MCP",
@@ -509,13 +486,11 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
       headers: { Authorization: "Bearer at-initial-SECRET" },
       generation: 1
     });
-    // Grant must NEVER expose refreshToken or clientSecret
     expect(JSON.stringify(freshGrant)).not.toContain("rt-1-SECRET");
     expect(JSON.stringify(freshGrant)).not.toContain("csec-1-SECRET");
     expect(noCalls.calls).toHaveLength(0);
     vi.restoreAllMocks();
 
-    // 2. Replace with expiring token (2 min left, within 5 min window) -> single-flight concurrent refresh
     value(
       await vault().putConnection(caller, "mcp:oauth", {
         name: "OAuth MCP",
@@ -569,7 +544,6 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
     expect(g2).toMatchObject({ headers: { Authorization: "Bearer at-refreshed-1" }, generation: 3 });
     expect((await storedConnection(userId, "mcp:oauth"))?.generation).toBe(3);
 
-    // Verify form-urlencoded params and redirect: "manual"
     const call0 = upstream.calls[0]!;
     expect(call0.init?.redirect).toBe("manual");
     const params = new URLSearchParams(call0.body);
@@ -581,7 +555,6 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
     expect(params.get("resource")).toBe("https://mcp.example.com/v1");
     vi.restoreAllMocks();
 
-    // 3. Force refresh uses the rotated refresh_token ("rt-2-rotated") and preserves it if omitted from response
     const upstream2 = mockUpstream({
       [TOKEN_URL]: () => json({ access_token: "at-refreshed-2", expires_in: 3600 })
     });
@@ -590,7 +563,6 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
     expect(new URLSearchParams(upstream2.calls[0]!.body).get("refresh_token")).toBe("rt-2-rotated");
     vi.restoreAllMocks();
 
-    // Another force refresh proves rt-2-rotated was preserved when omitted
     const upstream3 = mockUpstream({
       [TOKEN_URL]: () => json({ access_token: "at-refreshed-3", expires_in: 3600 })
     });
@@ -626,7 +598,6 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
       error: "needs_reconnect",
       status: 409
     });
-    // Subsequent grant stops hitting upstream once marked reauth_required
     expect(await vault().grantConnection(caller, await signedConnGrant(device, userId, "mcp:reauth"))).toMatchObject({
       ok: false,
       error: "needs_reconnect",
@@ -637,7 +608,6 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
     const listed = value(await vault().listConnections(caller));
     const conn = listed.connections.find((c) => c.id === "mcp:reauth");
     expect(conn?.status).toBe("reauth_required");
-    // Its code alone: the endpoint's free text is neither shown nor logged.
     expect(conn?.lastError).toBe("invalid_grant");
   });
 
@@ -654,10 +624,8 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
         await vault().putConnection(caller, id, { name: "Moves", url: "https://a.example.com/mcp", authKind: material.kind, material })
       );
       const before = value(await vault().grantConnection(caller, await signedConnGrant(device, userId, id)));
-      // Elsewhere on the same origin: as it was.
       expect(value(await vault().updateConnection(caller, id, { url: "https://a.example.com/v2/mcp" })).status).toBe("connected");
       expect(value(await vault().grantConnection(caller, await signedConnGrant(device, userId, id))).headers).toEqual(before.headers);
-      // Another host, port or name: nothing goes there.
       const moved = value(await vault().updateConnection(caller, id, { url: "https://b.example.net/mcp" }));
       expect(moved.status).toBe("needs_auth");
       const stored = await storedConnection(userId, id);
@@ -689,7 +657,6 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
       ).toMatchObject({ ok: false, error: "bad_request", status: 400 });
     }
 
-    // Non-443 port rejected for OAuth tokenEndpoint
     expect(
       await vault().putConnection(caller, "mcp:ssrf-port", {
         name: "Bad Port",
@@ -704,7 +671,6 @@ describe("VaultConnections OAuth single-flight refresh & SSRF defense", () => {
       })
     ).toMatchObject({ ok: false, error: "bad_request", status: 400 });
 
-    // Redirect from tokenEndpoint is refused and never followed
     value(
       await vault().putConnection(caller, "mcp:redir", {
         name: "Redirect",

@@ -1,7 +1,5 @@
-//! Load the existing Zeron delegation tools into this Pi process only.
 use crate::{HarnessError, process::Command, scratch::ScratchDir};
 
-/// The bridge extension reads its server from this variable.
 const CONFIG_ENV: &str = "ZERON_PI_MCP";
 
 pub(super) fn configure(
@@ -18,10 +16,6 @@ pub(super) fn configure(
     Ok(scratch)
 }
 
-/// [`configure`] for Zeron's own server plus the plugins' native servers
-/// ([`zeron_proto::RunRequest::extra_mcp`]). The bridge drives one server
-/// per extension, so each extra gets its own copy reading its own variable
-/// (`ZERON_PI_MCP_1`, …). `None` when there is no server at all.
 pub(super) fn configure_all(
     cmd: &mut Command,
     mcp: Option<&zeron_proto::McpServer>,

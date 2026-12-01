@@ -5,8 +5,6 @@ use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeron_rpc::{RpcError, RpcReply, RpcService, memory_client, methods};
 
-/// What the fake engine saw: `AwaitBackground`'s chat per call, and whether
-/// a blocked call was dropped (cancelled).
 #[derive(Default)]
 struct Engine {
     awaited: Mutex<Vec<String>>,
@@ -68,7 +66,6 @@ fn factory(engine: Arc<Engine>) -> ToolsFactory {
     })
 }
 
-/// One raw HTTP/1.1 exchange against `path`: (status, head, body as sent — chunked or not).
 async fn exchange_path(
     port: u16,
     method: &str,
@@ -100,7 +97,6 @@ async fn exchange_path(
     (status, head.to_ascii_lowercase(), body.to_owned())
 }
 
-/// One raw HTTP/1.1 exchange against `/mcp`: (status, head, body as sent — chunked or not).
 async fn exchange(port: u16, method: &str, headers: &[(&str, String)], body: &str) -> (u16, String, String) {
     exchange_path(port, method, "/mcp", headers, body).await
 }
@@ -152,8 +148,6 @@ async fn a_request_without_the_run_s_token_is_refused() {
     let (status, ..) = exchange(port, "POST", &[accept(), ("Authorization", grant.token().into())], &init).await;
     assert_eq!(status, 401, "token without the Bearer scheme");
 
-    // A browser page (Origin) and a rebound name (Host) never get as far as
-    // the token check.
     let with_origin = [accept(), bearer(grant.token()), ("Origin", "https://evil.example".into())];
     assert_eq!(exchange(port, "POST", &with_origin, &init).await.0, 403);
     let rebound = [accept(), bearer(grant.token()), ("Host", format!("evil.example:{port}"))];
@@ -164,7 +158,6 @@ async fn a_request_without_the_run_s_token_is_refused() {
     assert!(body.contains("\"protocolVersion\""), "{body}");
     assert!(!head.contains("mcp-session-id"), "stateless: no session is minted");
 
-    // Ended runs' tokens stop working at once.
     let token = grant.token().to_owned();
     drop(grant);
     assert_eq!(server.live_grants(), 0);
@@ -196,8 +189,6 @@ async fn one_run_s_token_acts_only_as_its_own_chat() {
     assert_eq!(status, 200);
     assert_eq!(*lock(&engine.awaited), ["chat-a", "chat-b"], "each token speaks for its own run's chat");
 
-    // And underneath the tools: the engine connection a token's calls use
-    // refuses what would act on another chat, whatever the params say.
     let client = memory_client(zeron_rpc::agent_service(engine.clone(), "chat-a".into()));
     let refused = client
         .call(methods::AWAIT_BACKGROUND, json!({ "chatId": "chat-b", "taskIds": ["t"], "waiting": true }))
@@ -205,7 +196,6 @@ async fn one_run_s_token_acts_only_as_its_own_chat() {
         .unwrap_err();
     assert!(refused.to_string().contains("calling chat only"), "{refused}");
     assert_eq!(lock(&engine.awaited).len(), 2, "never reached the engine");
-    // Methods outside the agent scope stay shut, as on the agent IPC token.
     let refused = client.call(methods::STOP_ENGINE, json!({})).await.unwrap_err();
     assert!(refused.to_string().contains("isn't open to agents"), "{refused}");
 }
@@ -217,7 +207,6 @@ async fn modern_requests_are_stateless_and_header_checked() {
     let port = server.port();
     let auth = || vec![accept(), bearer(grant.token())];
 
-    // No handshake: discovery and a call each stand alone.
     let mut headers = auth();
     headers.extend(modern_headers("server/discover", None));
     let (status, _, body) = exchange(port, "POST", &headers, &modern(1, "server/discover", json!({}))).await;
@@ -237,7 +226,6 @@ async fn modern_requests_are_stateless_and_header_checked() {
     assert!(listed["result"]["ttlMs"].is_u64());
     assert_eq!(listed["result"]["_meta"][META_SERVER_INFO]["name"], "zeron");
 
-    // Headers must match the body.
     let call = modern(3, "tools/call", json!({ "name": "wait_on_background", "arguments": { "task_ids": ["t"] } }));
     for (headers, why) in [
         (modern_headers("tools/call", None), "Mcp-Name missing"),
@@ -251,14 +239,12 @@ async fn modern_requests_are_stateless_and_header_checked() {
         assert_eq!(status, 400, "{why}");
         assert!(body.contains("-32020"), "{why}: {body}");
     }
-    // Base64-sentinel names decode before comparing.
     let mut all = auth();
     all.extend(modern_headers("tools/call", Some("=?base64?d2FpdF9vbl9iYWNrZ3JvdW5k?=")));
     let (status, _, body) = exchange(port, "POST", &all, &call).await;
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"resultType\":\"complete\""), "{body}");
 
-    // An unknown revision lists the ones served.
     let mut old = modern(4, "tools/list", json!({}));
     old = old.replace("2026-07-28", "2099-01-01");
     let mut headers = auth();
@@ -270,7 +256,6 @@ async fn modern_requests_are_stateless_and_header_checked() {
     assert!(refused["error"]["data"]["supported"].as_array().unwrap().contains(&json!("2026-07-28")));
 }
 
-/// Until no call is in flight (the cancelled one was stopped).
 async fn gone(server: &McpHttpServer) {
     for _ in 0..500 {
         if server.calls_in_flight() == 0 {
@@ -299,7 +284,6 @@ async fn a_closed_stream_cancels_its_call() {
     let read = stream.read(&mut head).await.unwrap();
     let head = String::from_utf8_lossy(&head[..read]).to_ascii_lowercase();
     assert!(head.contains("text/event-stream"), "{head}");
-    // Wait for the call to reach the engine, then hang up.
     for _ in 0..100 {
         if !lock(&engine.awaited).is_empty() {
             break;
@@ -330,12 +314,10 @@ async fn a_2025_cancel_notification_stops_its_call() {
     let (status, ..) = exchange(port, "POST", &[accept(), bearer(grant.token())], &cancel).await;
     assert_eq!(status, 202);
     gone(&server).await;
-    // The call's own stream ends without an answer.
     let (_, _, body) = pending.await.unwrap();
     assert!(!body.contains("\"result\""), "{body}");
 }
 
-/// Reads from `stream` until `text` has come, or panics.
 async fn read_until(stream: &mut tokio::net::TcpStream, text: &str) -> String {
     let mut seen = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -350,8 +332,6 @@ async fn read_until(stream: &mut tokio::net::TcpStream, text: &str) -> String {
     String::from_utf8_lossy(&seen).into_owned()
 }
 
-/// A `subscriptions/listen` stream opened with `token` (`Connection:
-/// close`, so its end ends the connection), past its acknowledgement.
 async fn open_listen(port: u16, token: &str) -> tokio::net::TcpStream {
     let body = modern(1, "subscriptions/listen", json!({ "notifications": { "toolsListChanged": true } }));
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -364,8 +344,6 @@ async fn open_listen(port: u16, token: &str) -> tokio::net::TcpStream {
     stream
 }
 
-/// A run's listen stream ends with its token: it held the tools (and their
-/// engine connection) for as long as the client kept it open.
 #[tokio::test]
 async fn a_listen_stream_ends_when_its_run_s_token_does() {
     let server = server(Arc::default()).await;
@@ -373,7 +351,6 @@ async fn a_listen_stream_ends_when_its_run_s_token_does() {
     let mut stream = open_listen(server.port(), grant.token()).await;
     assert_eq!(server.listens_open(), 1);
     drop(grant);
-    // The stream's last chunk, then the connection closes.
     let mut rest = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest))
         .await
@@ -381,7 +358,6 @@ async fn a_listen_stream_ends_when_its_run_s_token_does() {
         .unwrap();
 }
 
-/// A listen stream the client closes leaves its run's streams.
 #[tokio::test]
 async fn a_closed_listen_stream_is_let_go() {
     let server = server(Arc::default()).await;
@@ -398,7 +374,6 @@ async fn a_closed_listen_stream_is_let_go() {
     panic!("the closed listen stream is still held");
 }
 
-/// A connection that never finishes its request's headers is closed.
 #[tokio::test(start_paused = true)]
 async fn a_connection_trickling_its_headers_is_closed() {
     let server = server(Arc::default()).await;
@@ -414,7 +389,6 @@ async fn a_connection_trickling_its_headers_is_closed() {
         .unwrap();
 }
 
-/// Past the connection cap, a new connection waits until one ends.
 #[tokio::test]
 async fn connections_past_the_cap_wait_for_a_free_one() {
     let engine = Arc::<Engine>::default();
@@ -513,7 +487,6 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
         format!("http://127.0.0.1:{port}/mcp/server/linear_1.0")
     );
 
-    // Auth & CSRF/DNS-rebinding enforcement on /mcp/server/{id}.
     let (status, head, _) = exchange_path(port, "POST", "/mcp/server/linear", &[], "{}").await;
     assert_eq!(status, 401, "missing bearer token");
     assert!(head.contains("www-authenticate: bearer"));
@@ -548,19 +521,16 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
     .await;
     assert_eq!(status, 403, "rebound host rejected");
 
-    // Invalid server IDs -> 404.
     for bad in ["/mcp/server/", "/mcp/server/..", "/mcp/server/a/b", "/mcp/server/bad$id"] {
         let (status, ..) = exchange_path(port, "POST", bad, &[bearer(grant.token())], "{}").await;
         assert_eq!(status, 404, "{bad}");
     }
 
-    // Disallowed HTTP method -> 405.
     let (status, head, _) =
         exchange_path(port, "PUT", "/mcp/server/linear", &[bearer(grant.token())], "{}").await;
     assert_eq!(status, 405);
     assert!(head.contains("allow: get, post, delete"));
 
-    // POST, GET, DELETE succeed and pass headers through; loopback Authorization is stripped.
     let (status, head, body) = exchange_path(
         port,
         "POST",
@@ -599,7 +569,6 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
     .await;
     assert_eq!(status, 200);
 
-    // SSE passthrough.
     let (status, head, body) = exchange_path(
         port,
         "POST",
@@ -616,7 +585,6 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
     assert!(body.contains("data: {\"ok\":1}"), "{body}");
     assert!(body.contains("data: {\"ok\":2}"), "{body}");
 
-    // Proxy error -> 502 Bad Gateway.
     let (status, _, body) = exchange_path(
         port,
         "POST",
@@ -628,7 +596,6 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
     assert_eq!(status, 502);
     assert!(body.contains("upstream unreachable"), "{body}");
 
-    // Verify recorded requests never leaked loopback Authorization header.
     let seen = lock(&proxy.seen);
     assert_eq!(seen.len(), 5);
     assert_eq!(seen[0].0, "linear-v2.0");
@@ -657,7 +624,6 @@ async fn external_proxy_returns_404_when_no_proxy_is_registered() {
     )
     .await;
     assert_eq!(status, 404);
-    // Unauthenticated still fails with 401 rather than leaking proxy absence.
     let (status, ..) = exchange_path(server.port(), "POST", "/mcp/server/linear", &[], "{}").await;
     assert_eq!(status, 401);
 }

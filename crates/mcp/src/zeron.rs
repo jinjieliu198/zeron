@@ -1,11 +1,3 @@
-//! The engine client: a thin, reconnecting wrapper over `zeron_rpc` with the
-//! snapshot/resolve helpers the tools share.
-//!
-//! Watch streams are the engine's only read surface for chats, devices,
-//! spaces, sessions, and transcripts — there is no one-shot "get" RPC. A
-//! snapshot here is "subscribe, take the first item, drop" (drop cancels
-//! server-side), which is exactly what the sidebar does on attach.
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,49 +14,26 @@ use zeron_proto::{
 };
 use zeron_rpc::{RpcClient, RpcError, RpcSubscription, connect_ipc_as_agent, methods};
 
-/// First-item wait for a watch snapshot. Localhost; the engine answers
-/// watch attaches in milliseconds unless it is still assembling stores.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long a read waits on a chat's host before settling for this engine's
-/// replica. A sleeping Cloud machine is never woken by a read (only sends
-/// wake one), so a dark host must cost a read seconds, not the call.
 const HOST_READ_TIMEOUT: Duration = Duration::from_secs(5);
-/// Gap between resubscribes when a watch stream ends at a lifecycle
-/// boundary (chat2 cutover etc.) — the same contract the UI follows.
 const RESUBSCRIBE_DELAY: Duration = Duration::from_millis(300);
 
-/// How long a transcript read may take. A full read of a long chat crosses
-/// the relay at the uplink's speed.
 const TRANSCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Which chat this server speaks for, when the engine injected it into a
-/// harness. Unset when a human runs `zeron mcp` from a terminal.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Origin {
     pub chat_id: Option<String>,
     pub device_id: Option<String>,
-    /// The host launched the agent without its own subagent tools
-    /// ([`zeron_proto::McpServer::SIDE_CHATS_ONLY_ENV`]).
     pub side_chats_only: bool,
-    /// The agent's runtime brings it back on its own as background work
-    /// ends, so it may say it waits on that work
-    /// ([`zeron_proto::McpServer::WAITS_ON_BACKGROUND_ENV`]).
     pub waits_on_background: bool,
-    /// How the host wants this agent to delegate
-    /// ([`zeron_proto::McpServer::ASYNC_DELEGATION_ENV`]).
     pub delegation: Delegation,
 }
 
-/// How an agent works with others (Settings → General).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Delegation {
-    /// It waits for a child inside its turn, and messages any chat.
     #[default]
     Off,
-    /// It hands work to children in the background, works with them alone,
-    /// and is woken with their results.
     Parent,
-    /// It is such a child: its final reply is its result.
     Child,
 }
 
@@ -109,13 +78,10 @@ impl Origin {
     }
 }
 
-/// A dial failure as an RPC error.
 fn transport(error: anyhow::Error) -> RpcError {
     RpcError::Transport(format!("{error:#}"))
 }
 
-/// `ListHarnesses` row — the engine's `HarnessDescriptor`, re-declared here
-/// so this crate does not link the engine.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessInfo {
@@ -135,10 +101,6 @@ pub struct HarnessInfo {
     pub access_modes: Vec<zeron_proto::AccessMode>,
     #[serde(default)]
     pub supports_plan: bool,
-    /// Whether a login for this harness is present on the device, from
-    /// `ListAgentAccounts`. `None` = not asked or not answerable. Advisory:
-    /// detection does not see every credential source (an API key in the
-    /// environment, say), so only an explicit `false` counts against a harness.
     #[serde(skip)]
     pub signed_in: Option<bool>,
 }
@@ -152,53 +114,37 @@ fn default_steering_mode() -> SteeringMode {
 }
 
 impl HarnessInfo {
-    /// Offered on this device: installed and not switched off in Settings.
     pub fn available(&self) -> bool {
         self.installed && self.enabled.unwrap_or(true)
     }
 
-    /// Ready to take work: installed, enabled, and not known to be signed out.
-    /// What an agent picking a delegate should choose from.
     pub fn connected(&self) -> bool {
         self.available() && self.signed_in != Some(false)
     }
 
-    /// Can take a prompt inside the running turn (the composer's "Steer").
     pub fn steers_mid_turn(&self) -> bool {
         self.supports_steering && self.steering_mode == SteeringMode::StepBoundary
     }
 }
 
-/// Why a `wait_for_turn` returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TurnOutcome {
-    /// The chat finished a turn (or was already idle with nothing pending).
     Completed,
-    /// The agent asked a question and is blocked on `respond_to_input`.
     AwaitingInput,
-    /// The run failed.
     Errored,
-    /// The native turn was interrupted; no success receipt was produced.
     Interrupted,
-    /// The deadline passed with the chat still working (or never starting).
     TimedOut,
 }
 
 pub struct Zeron {
-    /// Engine IPC port; `None` = wrapped client only (no redial).
     port: Option<u16>,
-    /// Data dir whose `ipc-token` authenticates each (re)dial.
     data_dir: Option<std::path::PathBuf>,
     origin: Origin,
     rpc: Mutex<Option<Arc<RpcClient>>>,
 }
 
 impl Zeron {
-    /// Lazy dialer: nothing connects until the first tool call, so `zeron
-    /// mcp` starts (and answers `initialize`) even before the engine is up.
-    /// Every (re)dial re-reads the engine's agent-scoped IPC token
-    /// ([`connect_ipc_as_agent`]).
     pub fn new(port: u16, data_dir: Option<std::path::PathBuf>, origin: Origin) -> Self {
         Self {
             port: Some(port),
@@ -208,7 +154,6 @@ impl Zeron {
         }
     }
 
-    /// Wrap an already-connected client (tests, in-process embedding).
     pub fn with_client(client: RpcClient, origin: Origin) -> Self {
         Self {
             port: None,
@@ -230,7 +175,6 @@ impl Zeron {
         let Some(port) = self.port else {
             bail!("engine connection closed");
         };
-        // The agent-scoped token only: this server speaks for an agent.
         let client = connect_ipc_as_agent(port, self.data_dir.as_deref())
             .await
             .map_err(|e| {
@@ -247,8 +191,6 @@ impl Zeron {
         self.rpc.lock().await.take();
     }
 
-    /// Unary call with one reconnect on a closed socket (the engine
-    /// restarted underneath a long-lived agent session).
     pub async fn call(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         let client = self.client().await?;
         match client.call(method, params.clone()).await {
@@ -264,7 +206,6 @@ impl Zeron {
         }
     }
 
-    /// Open a watch stream (reconnecting once if the socket is gone).
     pub async fn subscribe(&self, method: &str, params: Value) -> anyhow::Result<RpcSubscription> {
         let client = self.client().await?;
         match client.subscribe_scoped(method, params.clone()).await {
@@ -280,9 +221,6 @@ impl Zeron {
         }
     }
 
-    /// [`Self::call`] keeping the engine's error as is, so a tool can show
-    /// a `Failed` message in its own words (no method prefix) and tell an
-    /// engine that lacks the method apart.
     pub async fn call_rpc(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let client = self.client().await.map_err(transport)?;
         match client.call(method, params.clone()).await {
@@ -295,9 +233,6 @@ impl Zeron {
         }
     }
 
-    /// A watch stream acknowledged by the engine before it returns, so an
-    /// engine without the method answers `UnknownMethod` instead of a
-    /// silent stream (reconnecting once if the socket is gone).
     pub async fn subscribe_checked(
         &self,
         method: &str,
@@ -314,7 +249,6 @@ impl Zeron {
         }
     }
 
-    /// First item of a watch stream, then cancel it.
     pub async fn snapshot(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         let mut rx = self.subscribe(method, params).await?;
         match tokio::time::timeout(SNAPSHOT_TIMEOUT, rx.recv()).await {
@@ -335,8 +269,6 @@ impl Zeron {
         let value = self.snapshot(method, params).await?;
         serde_json::from_value(value).with_context(|| format!("{method}: unexpected shape"))
     }
-
-    // ---- reads -------------------------------------------------------------
 
     pub async fn local_device_id(&self) -> anyhow::Result<String> {
         let value = self.call(methods::LOCAL_DEVICE, json!({})).await?;
@@ -367,9 +299,6 @@ impl Zeron {
         self.snapshot_as(methods::WATCH_SESSIONS, json!({})).await
     }
 
-    /// The harness catalog with each row's login state filled in. The login
-    /// lookup is best-effort: when the accounts listing is unavailable every
-    /// `signed_in` stays `None` and nothing is held against a harness.
     pub async fn harnesses(&self) -> anyhow::Result<Vec<HarnessInfo>> {
         self.harnesses_on(None).await
     }
@@ -432,14 +361,10 @@ impl Zeron {
         })
     }
 
-    /// The full transcript: attach, take the opening `reset` frame, detach.
     pub async fn transcript(&self, chat_id: &str) -> anyhow::Result<Vec<SessionMessageEntry>> {
         self.transcript_on(chat_id, None).await
     }
 
-    /// One window of a chat's transcript: from its host within
-    /// [`HOST_READ_TIMEOUT`] (freshest), else from this engine's replica of
-    /// the chat, as a sleeping or unreachable host can't answer.
     pub async fn window_of(&self, chat: &Chat, window: TranscriptWindow) -> anyhow::Result<TranscriptView> {
         if self.local_device_id().await.ok().as_deref() == Some(chat.device_id.as_str()) {
             return self.transcript_window(&chat.id, None, window).await;
@@ -474,7 +399,6 @@ impl Zeron {
         Ok(follow.entries)
     }
 
-    /// One window of the transcript, read and released.
     pub async fn transcript_window(
         &self,
         chat_id: &str,
@@ -488,9 +412,6 @@ impl Zeron {
         Ok(follow.view())
     }
 
-    /// A window kept up to date by the host's deltas: call
-    /// [`TranscriptFollow::next`] for each change, the first being the window
-    /// as it stands.
     pub async fn follow_transcript(
         &self,
         chat_id: &str,
@@ -523,13 +444,10 @@ impl Zeron {
         })
     }
 
-    // ---- writes ------------------------------------------------------------
-
     pub async fn mutate(&self, params: Value) -> anyhow::Result<Value> {
         self.call(methods::MUTATE, params).await
     }
 
-    /// Durable command into the chat doc; the host device drains it.
     pub async fn queue_command(
         &self,
         chat_id: &str,
@@ -549,8 +467,6 @@ impl Zeron {
             .to_owned())
     }
 
-    /// Queue-row send for a busy chat whose harness cannot steer mid-turn:
-    /// the host promotes it when the live turn ends.
     pub async fn queue_message(&self, chat_id: &str, text: &str) -> anyhow::Result<String> {
         let reply = self
             .call(
@@ -565,9 +481,6 @@ impl Zeron {
             .to_owned())
     }
 
-    // ---- resolution --------------------------------------------------------
-
-    /// Full id, unique id prefix, or exact (case-insensitive) title.
     pub async fn resolve_chat(&self, key: &str) -> anyhow::Result<Chat> {
         let key = key.trim();
         if key.is_empty() {
@@ -577,14 +490,11 @@ impl Zeron {
         resolve_chat_in(&chats, key)
     }
 
-    /// Space id, exact path, display name, or unique path suffix.
     pub async fn resolve_space(&self, key: &str) -> anyhow::Result<Space> {
         let spaces = self.spaces().await?;
         resolve_space_in(&spaces, key.trim())
     }
 
-    /// Resolve the host first when specified, so repeated project names/paths
-    /// on other machines cannot influence selection.
     pub async fn resolve_target(
         &self,
         project: Option<&str>,
@@ -620,7 +530,6 @@ impl Zeron {
         ))
     }
 
-    /// Device id or exact name; `None` means this engine's own device.
     pub async fn resolve_device_id(&self, key: Option<&str>) -> anyhow::Result<String> {
         let Some(key) = key.map(str::trim).filter(|k| !k.is_empty()) else {
             return self.local_device_id().await;
@@ -654,17 +563,6 @@ impl Zeron {
         }
     }
 
-    // ---- turn waiting ------------------------------------------------------
-
-    /// Block until `chat`'s turn settles.
-    ///
-    /// `expect_turn` says a send is in flight: the wait then ends only when
-    /// the session row moves past `baseline` (a new `last_completed_turn`,
-    /// an `awaitingInput`/`errored` stamp newer than the baseline, or a
-    /// working→idle edge) — a chat with no row yet, or an idle row identical
-    /// to the baseline, is a run that has not started and keeps waiting.
-    /// Without `expect_turn` the current posture is answered immediately
-    /// unless the chat is working.
     pub async fn wait_for_turn(
         &self,
         chat: &Chat,
@@ -701,8 +599,6 @@ impl Zeron {
                     }
                 };
                 let Some(session) = session_for(&sessions, chat) else {
-                    // No row at all: the chat never ran. With a send in
-                    // flight the row appears when the host picks it up.
                     if expect_turn {
                         continue;
                     }
@@ -713,16 +609,12 @@ impl Zeron {
                         || session.last_completed_turn != b.last_completed_turn
                         || session.last_turn_outcome != b.last_turn_outcome
                 });
-                // Liveness expiry is not a completion edge. Keep waiting for
-                // fresh evidence (or the deadline), just like the sidebar.
                 if zeron_proto::view::session_stale(&session, chrono::Utc::now()) {
                     last = Some(session);
                     continue;
                 }
                 match session.activity_status() {
                     SessionStatus::Working => {
-                        // A terminal may be working beside an idle native
-                        // session. It cannot satisfy a pending native send.
                         saw_working |= !expect_turn || session.status == SessionStatus::Working;
                         last = Some(session);
                     }
@@ -732,9 +624,6 @@ impl Zeron {
                     SessionStatus::Errored if advanced || saw_working => {
                         return Ok((TurnOutcome::Errored, Some(session)));
                     }
-                    // Its turn ended into a wait on background work that will
-                    // wake its agent: it isn't done yet, and its finish is
-                    // marked when the wait is over.
                     SessionStatus::Idle
                         if zeron_proto::view::waiting(Some(&session), chrono::Utc::now()).is_some() =>
                     {
@@ -742,8 +631,6 @@ impl Zeron {
                         last = Some(session);
                     }
                     SessionStatus::Idle => {
-                        // (Cut off by its engine's own stop, the turn goes on
-                        // once that starts again.)
                         if session
                             .last_turn_outcome
                             .is_some_and(|o| o.status == zeron_proto::DoneStatus::Interrupted && !o.resumes)
@@ -758,8 +645,6 @@ impl Zeron {
                         }
                         let turn_changed = match baseline {
                             Some(b) => b.last_completed_turn != session.last_completed_turn,
-                            // A row that did not exist at send time only
-                            // counts once it records a finished turn.
                             None if expect_turn => session.last_completed_turn.is_some(),
                             None => true,
                         };
@@ -784,26 +669,21 @@ fn no_transcript() -> anyhow::Error {
     )
 }
 
-/// A window of a transcript and the facts about the rest of it.
 #[derive(Debug, Clone)]
 pub struct TranscriptView {
     pub entries: Vec<SessionMessageEntry>,
     pub info: TranscriptWindowInfo,
 }
 
-/// A live `WatchDocMessages` subscription. Dropping it cancels on the host.
 pub struct TranscriptFollow {
     rx: RpcSubscription,
     window: Option<TranscriptWindow>,
-    /// The slice from a host that applied the window, else everything.
     entries: Vec<SessionMessageEntry>,
     info: Option<TranscriptWindowInfo>,
     opened: bool,
 }
 
 impl TranscriptFollow {
-    /// Wait for the next change. Before the opening `reset` nothing else
-    /// counts; an error means this subscription is over.
     pub async fn next(&mut self) -> anyhow::Result<()> {
         loop {
             let Some(mut item) = self.rx.recv().await else {
@@ -825,13 +705,10 @@ impl TranscriptFollow {
         }
     }
 
-    /// Whether the opening `reset` arrived on this subscription.
     pub fn opened(&self) -> bool {
         self.opened
     }
 
-    /// The window as of the last [`Self::next`]. An older host ignored the
-    /// window and sent everything: the same slice is taken here.
     pub fn view(&self) -> TranscriptView {
         match (&self.info, &self.window) {
             (Some(info), _) => TranscriptView {
@@ -857,8 +734,6 @@ impl TranscriptFollow {
     }
 }
 
-/// The session row that speaks for `chat`: the host device's, else the
-/// freshest one (a chat re-homed mid-flight can briefly have two).
 pub fn session_for(sessions: &[Session], chat: &Chat) -> Option<Session> {
     let mine: Vec<&Session> = sessions.iter().filter(|s| s.chat_id == chat.id).collect();
     mine.iter()
@@ -958,7 +833,6 @@ pub fn resolve_space_in(spaces: &[Space], key: &str) -> anyhow::Result<Space> {
     bail!("no project matches {key:?} (id, path, or name); try list_projects")
 }
 
-/// Eight-char id prefix, the sidebar's convention.
 pub fn short(id: &str) -> &str {
     &id[..id.len().min(8)]
 }
@@ -991,7 +865,7 @@ mod tests {
         .unwrap();
         for native_finished in [false, true] {
             let mut current = baseline.clone();
-            current.updated_at = now; // Could also be a terminal liveness update.
+            current.updated_at = now;
             if native_finished {
                 current.last_turn_outcome.as_mut().unwrap().finished_at = now;
             }
@@ -1042,7 +916,6 @@ mod tests {
             serde_json::from_value(v).unwrap()
         };
         let baseline = row("idle", Some("t0"), false);
-        // Working, then its turn ends into a wait: still going.
         let rpc = zeron_rpc::memory_client(Arc::new(Service(vec![
             row("working", Some("t0"), false),
             row("idle", Some("t0"), true),
@@ -1053,7 +926,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome, TurnOutcome::TimedOut);
-        // The wait over, its finish marked: completed.
         let rpc = zeron_rpc::memory_client(Arc::new(Service(vec![
             row("working", Some("t0"), false),
             row("idle", Some("t0"), true),
@@ -1113,7 +985,6 @@ mod tests {
             .await
             .expect("one-shot watch cancelled without another event");
         }
-        // Keep the RPC connection alive throughout: disconnect must not be the cleanup.
         client
             .snapshot(methods::WATCH_DEVICES, json!({}))
             .await
@@ -1195,7 +1066,6 @@ mod tests {
         for candidate in ["s1", "s2", "dev", "other-device"] {
             assert!(err.contains(candidate), "{err}");
         }
-        // A unique path suffix must not override ambiguous display names.
         let spaces = [
             space("s1", "/repo/comet", None),
             space("s2", "/repo/other", Some("comet")),
@@ -1218,8 +1088,6 @@ mod tests {
         );
         assert_eq!(resolve_space_in(&spaces, "ios").unwrap().id, "s2");
         assert_eq!(resolve_space_in(&spaces, "comet-ios").unwrap().id, "s2");
-        // "comet" is the exact display name of s1 even though it is also a
-        // substring of s2's path.
         assert_eq!(resolve_space_in(&spaces, "comet").unwrap().id, "s1");
         assert!(resolve_space_in(&spaces, "GitHub").is_err());
     }

@@ -1,39 +1,3 @@
-//! Zeron's MCP tools served by the engine itself, over loopback Streamable
-//! HTTP — so an agent's run needs no `zeron mcp` process of its own.
-//!
-//! **Stateless.** The server keeps nothing per client connection: every
-//! request is authenticated by its run's bearer token and stands on its own,
-//! so an agent stopped and resumed (`--resume`) re-establishes nothing. It
-//! speaks both eras of the protocol on one endpoint (`/mcp`):
-//!
-//! - **Modern** (`2026-07-28`): a request whose `params._meta` carries
-//!   `io.modelcontextprotocol/protocolVersion` is served per that revision —
-//!   no `initialize`, `server/discover`, the `MCP-Protocol-Version` /
-//!   `Mcp-Method` / `Mcp-Name` headers checked against the body (`400` +
-//!   `HeaderMismatch` otherwise), `resultType` on every result, list changes
-//!   on a `subscriptions/listen` stream.
-//! - **Legacy** (`2024-11-05` … `2025-11-25`): `initialize` is answered
-//!   without an `Mcp-Session-Id` (the 2025 transport makes sessions
-//!   optional), and a session header a client sends anyway is ignored.
-//!
-//! Either way a call answers within its own POST: a long one (a
-//! `wait_for_turn`, a send that waits) streams SSE with progress
-//! notifications and keep-alive comments, then its response. Closing that
-//! stream cancels the call; nothing is resumable. GET and DELETE answer
-//! `405`, as the 2026 transport says (a 2025 client then has no standalone
-//! stream, which that revision allows).
-//!
-//! **Security.** Bound to `127.0.0.1` only, on a port of its own (never the
-//! IPC port). Every request must present `Authorization: Bearer <token>`,
-//! a token the engine minted for ONE run ([`McpHttpServer::grant`]): it
-//! names that run's chat, so whatever a request does it does as that chat,
-//! and it stops working when the run ends ([`Grant`] drops). A request
-//! carrying `Origin` (any browser page) is refused, and so is one whose
-//! `Host` isn't the loopback address (DNS rebinding). The token reaches what
-//! the old stdio server's agent token reached — the engine's
-//! agent-scoped methods ([`zeron_rpc::agent_allowed`]) — and no more; the
-//! methods that act on "the calling chat" are pinned to the token's chat.
-
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -52,51 +16,30 @@ use crate::jsonrpc::{cap_reply, error_response, handle_request};
 use crate::tools::Tools;
 use crate::zeron::Origin;
 
-/// The modern revisions served statelessly.
 pub const MODERN_VERSIONS: [&str; 1] = ["2026-07-28"];
-/// The `initialize`-era revisions answered on this endpoint (the stdio
-/// server's, plus the last 2025 revision a client may ask for).
 pub const LEGACY_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 const META_SUBSCRIPTION: &str = "io.modelcontextprotocol/subscriptionId";
 
-/// JSON-RPC codes the 2026 revision reserves.
 const HEADER_MISMATCH: i64 = -32020;
 const UNSUPPORTED_VERSION: i64 = -32022;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_REQUEST: i64 = -32600;
 const PARSE_ERROR: i64 = -32700;
 
-/// The largest request body read. Tool arguments are small (images and
-/// visual assets travel as paths).
 const MAX_BODY: usize = 8 * 1024 * 1024;
-/// A call still running sends a progress notification this often (when the
-/// client gave a progress token), as the stdio server does.
 const PROGRESS_EVERY: Duration = Duration::from_secs(30);
-/// An SSE stream with nothing to say sends a comment this often, so no idle
-/// timeout on the client's side closes it (clients ignore comments).
 const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(15);
-/// How long a client may cache `tools/list` (modern `ttlMs`): plugin tools
-/// come and go, and a client not listening for changes re-lists after this.
 const TOOLS_TTL_MS: u64 = 30_000;
-/// The most connections served at once; more wait to be accepted. Each warm
-/// agent may hold one open (its `subscriptions/listen` stream), and its
-/// long calls one each.
 const MAX_CONNECTIONS: usize = 128;
-/// How long a client has to send a request's headers once it starts one:
-/// a connection trickling them (or sending none) is closed.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 type Body = UnsyncBoxBody<Bytes, Infallible>;
 
-/// Builds the tools one grant's requests run: Zeron's tools speaking for
-/// `origin`, over a connection to the engine scoped to `origin`'s chat.
 pub type ToolsFactory = Arc<dyn Fn(&Origin) -> Arc<Tools> + Send + Sync>;
 
-/// An authenticated loopback request targeting an external managed MCP server
-/// (`/mcp/server/{server_id}`).
 pub struct ExternalProxyRequest {
     pub server_id: String,
     pub method: hyper::Method,
@@ -104,15 +47,12 @@ pub struct ExternalProxyRequest {
     pub body: bytes::Bytes,
 }
 
-/// Response returned by an [`ExternalMcpProxy`] (JSON or streamed SSE).
 pub struct ExternalProxyResponse {
     pub status: hyper::StatusCode,
     pub headers: hyper::HeaderMap,
     pub body: UnsyncBoxBody<bytes::Bytes, std::convert::Infallible>,
 }
 
-/// Forwards authenticated `/mcp/server/{server_id}` requests to upstream MCP
-/// servers with managed credentials injected by the engine.
 pub trait ExternalMcpProxy: Send + Sync {
     fn forward(
         &self,
@@ -122,11 +62,6 @@ pub trait ExternalMcpProxy: Send + Sync {
     >;
 }
 
-/// One run's access: who it speaks for, its tools (made at its first
-/// call), its calls in flight (so a 2025 client's
-/// `notifications/cancelled` can stop one) and its `subscriptions/listen`
-/// streams. Not connection state: the same for every request the run's
-/// token makes. Its calls and streams end when the run's [`Grant`] drops.
 struct GrantState {
     token: String,
     origin: Origin,
@@ -143,14 +78,12 @@ struct Inner {
     grants: Mutex<Vec<Arc<GrantState>>>,
 }
 
-/// A run's access to the endpoint: its token works until this drops.
 pub struct Grant {
     inner: Weak<Inner>,
     state: Arc<GrantState>,
 }
 
 impl Grant {
-    /// The bearer token (`Authorization: Bearer …`).
     pub fn token(&self) -> &str {
         &self.state.token
     }
@@ -168,8 +101,6 @@ impl Drop for Grant {
             return;
         };
         lock(&inner.grants).retain(|grant| !Arc::ptr_eq(grant, &self.state));
-        // Calls still running for a finished run end with it, and so do
-        // its listen streams (each held its tools' engine connection).
         for (_, call) in lock(&self.state.in_flight).drain() {
             call.abort();
         }
@@ -179,7 +110,6 @@ impl Drop for Grant {
     }
 }
 
-/// The engine's MCP endpoint. Dropping it stops the listener.
 pub struct McpHttpServer {
     inner: Arc<Inner>,
     accept: tokio::task::JoinHandle<()>,
@@ -192,13 +122,10 @@ impl Drop for McpHttpServer {
 }
 
 impl McpHttpServer {
-    /// Bind `127.0.0.1` on a free port and serve until dropped.
     pub async fn bind(factory: ToolsFactory) -> std::io::Result<Self> {
         Self::bind_with_external(factory, None).await
     }
 
-    /// Bind `127.0.0.1` on a free port, optionally forwarding
-    /// `/mcp/server/{id}` requests through `external`.
     pub async fn bind_with_external(
         factory: ToolsFactory,
         external: Option<Arc<dyn ExternalMcpProxy>>,
@@ -206,7 +133,6 @@ impl McpHttpServer {
         Self::bind_inner(factory, external, MAX_CONNECTIONS).await
     }
 
-    /// [`Self::bind`], serving at most `max_connections` at once.
     #[cfg(test)]
     async fn bind_with(factory: ToolsFactory, max_connections: usize) -> std::io::Result<Self> {
         Self::bind_inner(factory, None, max_connections).await
@@ -229,7 +155,6 @@ impl McpHttpServer {
         let slots = Arc::new(tokio::sync::Semaphore::new(max_connections));
         let accept = tokio::spawn(async move {
             loop {
-                // A free slot before the next connection is taken.
                 let Ok(slot) = slots.clone().acquire_owned().await else {
                     return;
                 };
@@ -256,17 +181,14 @@ impl McpHttpServer {
         self.inner.port
     }
 
-    /// `http://127.0.0.1:{port}/mcp`.
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/mcp", self.inner.port)
     }
 
-    /// `http://127.0.0.1:{port}/mcp/server/{server_id}`.
     pub fn server_url(&self, server_id: &str) -> String {
         format!("http://127.0.0.1:{}/mcp/server/{}", self.inner.port, server_id)
     }
 
-    /// A fresh token for one run speaking as `origin`.
     pub fn grant(&self, origin: Origin) -> std::io::Result<Grant> {
         let token = zeron_rpc::ipc_auth::generate_token()?;
         let state = Arc::new(GrantState {
@@ -284,7 +206,6 @@ impl McpHttpServer {
         })
     }
 
-    /// Tool calls running now, across runs (tests, diagnostics).
     pub fn calls_in_flight(&self) -> usize {
         lock(&self.inner.grants)
             .iter()
@@ -292,13 +213,10 @@ impl McpHttpServer {
             .sum()
     }
 
-    /// How many runs hold a live token (tests, diagnostics).
     pub fn live_grants(&self) -> usize {
         lock(&self.inner.grants).len()
     }
 
-    /// `subscriptions/listen` streams open now, across runs (tests,
-    /// diagnostics).
     pub fn listens_open(&self) -> usize {
         lock(&self.inner.grants)
             .iter()
@@ -321,7 +239,6 @@ async fn serve_socket(inner: Arc<Inner>, stream: tokio::net::TcpStream, peer: So
         async move { Ok::<_, Infallible>(handle(inner, request).await) }
     });
     let io = hyper_util::rt::TokioIo::new(stream);
-    // (The timer is what makes the header timeout apply.)
     if let Err(err) = hyper::server::conn::http1::Builder::new()
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(HEADER_READ_TIMEOUT)
@@ -352,7 +269,6 @@ fn json_response(status: StatusCode, value: &Value) -> Response<Body> {
     response
 }
 
-/// A JSON-RPC error with no request id, for refusals before the body is read.
 fn refusal(status: StatusCode, message: &str) -> Response<Body> {
     json_response(status, &error_response(Value::Null, INVALID_REQUEST, message))
 }
@@ -361,9 +277,6 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|value| value.to_str().ok())
 }
 
-/// The `Host` a loopback client sends: `127.0.0.1`, `localhost` or `[::1]`,
-/// on this port. Anything else came through a name that resolved here
-/// (DNS rebinding).
 fn host_allowed(headers: &HeaderMap, port: u16) -> bool {
     let Some(host) = header(headers, "host") else {
         return false;
@@ -374,8 +287,6 @@ fn host_allowed(headers: &HeaderMap, port: u16) -> bool {
         .any(|name| host == format!("{name}:{port}"))
 }
 
-/// Constant-time equality, so a wrong token's timing says nothing about a
-/// right one.
 fn same_token(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
@@ -389,7 +300,6 @@ fn find_grant(inner: &Inner, headers: &HeaderMap) -> Option<Arc<GrantState>> {
     if presented.is_empty() {
         return None;
     }
-    // Every grant compared, so the match's position leaks nothing either.
     let grants = lock(&inner.grants);
     let mut found = None;
     for grant in grants.iter() {
@@ -400,7 +310,6 @@ fn find_grant(inner: &Inner, headers: &HeaderMap) -> Option<Arc<GrantState>> {
     found
 }
 
-/// Decode a `=?base64?…?=` header value (2026 transport, Value Encoding).
 fn decode_header_value(value: &str) -> Option<String> {
     use base64::Engine as _;
     match value
@@ -415,7 +324,6 @@ fn decode_header_value(value: &str) -> Option<String> {
     }
 }
 
-/// Which era a message speaks, read from its own `_meta`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Era<'a> {
     Modern(&'a str),
@@ -441,8 +349,6 @@ fn mismatch(id: Value, message: String) -> Response<Body> {
     )
 }
 
-/// The 2026 header checks: `MCP-Protocol-Version` and `Mcp-Method` on every
-/// request, `Mcp-Name` where the method names a tool, each matching the body.
 fn check_modern_headers(
     headers: &HeaderMap,
     id: &Value,
@@ -495,7 +401,6 @@ fn server_info() -> Value {
     json!({ "name": "zeron", "version": env!("CARGO_PKG_VERSION") })
 }
 
-/// A modern result: `resultType`, and the server named in `_meta`.
 fn modernize(mut response: Value, method: &str) -> Value {
     if let Some(result) = response.get_mut("result").and_then(Value::as_object_mut) {
         result.insert("resultType".into(), json!("complete"));
@@ -577,7 +482,6 @@ async fn handle_external(
     } else {
         Bytes::new()
     };
-    // Never forward the loopback run grant token to an upstream MCP server.
     headers.remove(hyper::header::AUTHORIZATION);
     let server_id_for_log = server_id.clone();
     match proxy
@@ -612,8 +516,6 @@ async fn handle_external(
             response
         }
         Err(err) => {
-            // (The agent's MCP client drops a server that fails quietly: said
-            // here, or nothing anywhere says why its tools are missing.)
             tracing::warn!(server = %server_id_for_log, error = %err, "mcp gateway: forward failed");
             json_response(
                 StatusCode::BAD_GATEWAY,
@@ -625,7 +527,6 @@ async fn handle_external(
 
 async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> Response<Body> {
     let headers = request.headers().clone();
-    // Any browser page carries `Origin`; nothing that should reach this does.
     if headers.contains_key("origin") {
         return refusal(StatusCode::FORBIDDEN, "origin not allowed");
     }
@@ -647,7 +548,6 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
         return empty(StatusCode::NOT_FOUND);
     }
     if request.method() != Method::POST {
-        // No standalone stream (2026: removed) and no sessions to delete.
         let mut response = empty(StatusCode::METHOD_NOT_ALLOWED);
         response
             .headers_mut()
@@ -682,12 +582,10 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
     }
     let id = message.get("id").cloned();
     let Some(method) = message.get("method").and_then(Value::as_str).map(str::to_owned) else {
-        // A JSON-RPC response: the server sends no requests to answer.
         return refusal(StatusCode::BAD_REQUEST, "expected a request or notification");
     };
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     let era = era(&message);
-    // What each agent speaks, for the record (which revision it negotiates).
     match (era, method.as_str()) {
         (Era::Legacy, "initialize") => tracing::info!(
             chat = ?grant.origin.chat_id,
@@ -706,8 +604,6 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
     }
 
     let Some(id) = id else {
-        // Notifications. The 2026 transport has none (closing a stream is
-        // the cancel); a 2025 client cancels by id.
         if method == "notifications/cancelled"
             && let Some(key) = params.get("requestId").map(Value::to_string)
             && let Some(call) = lock(&grant.in_flight).remove(&key)
@@ -763,7 +659,6 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
                     )
                 }
                 "subscriptions/listen" => listen(&inner, &grant, id, &params),
-                // Gone in this revision (handshake, liveness by request).
                 "initialize" | "ping" | "logging/setLevel" => json_response(
                     StatusCode::NOT_FOUND,
                     &error_response(id, METHOD_NOT_FOUND, &format!("unknown method: {method}")),
@@ -793,8 +688,6 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
             }
             match method.as_str() {
                 "tools/call" => call(&inner, &grant, &headers, id, method, params, false),
-                // `initialize` included: answered with no session id, so the
-                // client sends none (and one sent anyway is ignored).
                 _ => {
                     let tools = tools_for(&inner, &grant);
                     json_response(StatusCode::OK, &handle_request(&tools, id, &method, params).await)
@@ -804,9 +697,6 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
     }
 }
 
-/// Ends the listen stream it guards when the response stream is dropped
-/// (the client closed it, or the connection went), and takes it off its
-/// grant's streams.
 struct ListenGuard {
     stream: tokio::task::AbortHandle,
     grant: Weak<GrantState>,
@@ -822,9 +712,6 @@ impl Drop for ListenGuard {
     }
 }
 
-/// Aborts the call it guards when the response stream is dropped (the
-/// client closed it: the 2026 cancel; or the connection went), and takes it
-/// off its grant's calls in flight.
 struct CallGuard {
     call: tokio::task::AbortHandle,
     grant: Weak<GrantState>,
@@ -851,8 +738,6 @@ fn sse_event(message: &Value) -> Bytes {
     Bytes::from(format!("event: message\ndata: {message}\n\n"))
 }
 
-/// A body fed by `rx`; `guard` lives (and its call runs) as long as the
-/// body does.
 fn sse_body<G: Send + 'static>(rx: mpsc::Receiver<Bytes>, guard: G) -> Body {
     let stream = futures::stream::unfold((rx, guard), |(mut rx, guard)| async move {
         rx.recv()
@@ -862,9 +747,6 @@ fn sse_body<G: Send + 'static>(rx: mpsc::Receiver<Bytes>, guard: G) -> Body {
     BodyExt::boxed_unsync(StreamBody::new(stream))
 }
 
-/// `tools/call`: run on a task of its own, answered on an SSE stream (with
-/// progress and keep-alives while it runs) when the client takes one, else
-/// as one JSON object once it ends.
 fn call(
     inner: &Arc<Inner>,
     grant: &Arc<GrantState>,
@@ -938,7 +820,6 @@ fn call(
         sse_headers(&mut response);
         response
     } else {
-        // One JSON object: the body is the single message the task sends.
         let mut response = Response::new(sse_body(out_rx, guard));
         response
             .headers_mut()
@@ -947,9 +828,6 @@ fn call(
     }
 }
 
-/// `subscriptions/listen` (2026): acknowledge what's honoured — tool-list
-/// changes only — and then send each one, tagged with the subscription, on
-/// this stream until the client closes it.
 fn listen(inner: &Arc<Inner>, grant: &Arc<GrantState>, id: Value, params: &Value) -> Response<Body> {
     let wants_tools = params
         .get("notifications")
@@ -958,7 +836,6 @@ fn listen(inner: &Arc<Inner>, grant: &Arc<GrantState>, id: Value, params: &Value
         .unwrap_or(false);
     let tools = tools_for(inner, grant);
     let (out_tx, out_rx) = mpsc::channel::<Bytes>(16);
-    // Registered before it runs, under the lock a dropping grant drains.
     let mut listens = lock(&grant.listens);
     let task = tokio::spawn(async move {
         let honoured = if wants_tools {

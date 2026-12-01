@@ -1,7 +1,3 @@
-/**
- * Attachment bytes awaiting a Cloud machine (src/attachment-blobs.ts) against a
- * real R2 binding: who may touch them, the size limit, the checksum.
- */
 import { SELF, env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
@@ -44,7 +40,6 @@ const put = (bearer: string | undefined, path: string, bytes: Uint8Array, header
 
 const PNG = new TextEncoder().encode("not really a png, but bytes");
 
-/** A user whose laptop sends to a chat hosted on their Cloud machine. */
 const world = async () => {
   const u: TestUser = newUser("att");
   const cloud = `cloud-${rand()}`;
@@ -124,7 +119,6 @@ describe("attachment bytes", () => {
     expect(read.status).toBe(404);
     await read.body?.cancel();
 
-    // Writes and deletes land in the stranger's own namespace, not this one.
     await (await put(stranger, path, new TextEncoder().encode("overwritten"))).body?.cancel();
     await (await call("DELETE", path, stranger)).body?.cancel();
     const uploadId = path.split("/").at(-1)!;
@@ -187,7 +181,6 @@ describe("attachment bytes", () => {
     await stored.body?.cancel();
     const read = await call("GET", `/blob/${chat}/part1`, user);
     expect(await read.text()).toBe("output");
-    // Malformed ids under the new route never reach R2.
     const bad = await call("GET", `/blob/${chat}/attachments/a.b`, user);
     expect(bad.status).toBe(404);
     await bad.body?.cancel();
@@ -195,7 +188,6 @@ describe("attachment bytes", () => {
 });
 
 describe("the per-user quota", () => {
-  /** The route as the Worker runs it, with these limits. */
   const limited = (bytes: number, objects: number) => {
     const quotaEnv = {
       ...(env as unknown as Env),
@@ -218,7 +210,6 @@ describe("the per-user quota", () => {
     expect(DEFAULT_QUOTA_BYTES).toBe(1024 * 1024 * 1024);
     expect(DEFAULT_QUOTA_OBJECTS).toBe(500);
     expect(quotaOf({ ATTACHMENT_QUOTA_BYTES: "10", ATTACHMENT_QUOTA_OBJECTS: "2" })).toEqual({ bytes: 10, objects: 2 });
-    // Nonsense falls back rather than locking everyone out.
     expect(quotaOf({ ATTACHMENT_QUOTA_BYTES: "0", ATTACHMENT_QUOTA_OBJECTS: "lots" })).toEqual({
       bytes: DEFAULT_QUOTA_BYTES,
       objects: DEFAULT_QUOTA_OBJECTS
@@ -236,7 +227,6 @@ describe("the per-user quota", () => {
     expect(over.body).toMatchObject({ error: "quota_exceeded", usedObjects: 2, limitObjects: 2 });
     expect(await env.BLOBS.head(attachmentKey(user, chat, "c"))).toBeNull();
 
-    // Sending the same file again replaces it: no new place needed.
     expect((await call("PUT", user, chat, "b", PNG)).status).toBe(200);
 
     expect((await call("DELETE", user, chat, "a")).status).toBe(200);

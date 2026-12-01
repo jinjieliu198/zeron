@@ -1,25 +1,3 @@
-//! `ReadToolOutput {chatId, toolId, offset}`: one command's whole output,
-//! read from the run journal of the device that ran it.
-//!
-//! The chat's doc keeps only a command's last few lines
-//! ([`zeron_doc::command_output_tail`]); the whole output never syncs
-//! (docs/chat2-sync.md A1). A reader who expands a command asks its host for
-//! the rest, and the host answers from its own journal:
-//!
-//! - only a command's (`ToolCall::Exec`) output, never another tool's (file
-//!   reads, searches, fetches and MCP results stay on the host);
-//! - made safe to leave the host exactly as the doc's tail is
-//!   ([`zeron_doc::command_output_end`]): redacted before it is cut, and a
-//!   command that prints secrets by nature answers only the withheld note;
-//! - its last [`TOOL_OUTPUT_MAX_BYTES`], from a line's start, `trimmed` when
-//!   earlier output was let go;
-//! - in [`TOOL_OUTPUT_CHUNK_BYTES`] pieces, each ending on a character,
-//!   asked for again from `nextOffset` until `done`.
-//!
-//! A subagent's doc (`{chat}--sub--{id}`) reads its root chat's journal,
-//! where the subagent's tools are recorded. A chat whose journal is gone (an
-//! old one, or one imported without it) answers [`ToolOutputError::NotAvailable`].
-
 use zeron_proto::{TOOL_OUTPUT_CHUNK_BYTES, TOOL_OUTPUT_MAX_BYTES, ToolCall, ToolOutputChunk};
 
 use crate::run_journal::{JournalError, RunJournal};
@@ -38,16 +16,12 @@ pub enum ToolOutputError {
     Journal(#[from] JournalError),
 }
 
-/// The chat whose journal records `doc_id`'s tools: a subagent's doc (and a
-/// nested one's) is named after its root chat.
 pub fn journal_chat(doc_id: &str) -> &str {
     doc_id
         .split_once("--sub--")
         .map_or(doc_id, |(chat, _)| chat)
 }
 
-/// One chunk of the whole output of tool `tool_id` in `doc_id`, from byte
-/// `offset` of the redacted text.
 pub fn read(
     journal: &RunJournal,
     doc_id: &str,
@@ -66,7 +40,6 @@ pub fn read(
     });
     let (text, lines, trimmed) = match whole {
         Some(end) => (end.text, end.lines, end.truncated),
-        // It printed nothing: an empty, finished answer.
         None => (String::new(), 0, false),
     };
     let start = usize::try_from(offset).map_err(|_| ToolOutputError::BadOffset)?;
@@ -130,7 +103,6 @@ mod tests {
         (dir, journal)
     }
 
-    /// Every chunk from offset 0 until `done`, joined.
     fn read_all(journal: &RunJournal, doc: &str, tool: &str) -> (String, ToolOutputChunk, usize) {
         let mut text = String::new();
         let mut offset = 0;
@@ -172,7 +144,6 @@ mod tests {
         assert_eq!(last.bytes, text.len() as u64);
         assert_eq!(last.exit_code, Some(0));
         assert!(!last.trimmed);
-        // The doc kept ten of those lines and said how many there are.
         let tail = zeron_doc::command_output_tail("cargo test", &output).unwrap();
         assert_eq!(tail.text.lines().count(), zeron_doc::COMMAND_TAIL_MAX_LINES);
         assert_eq!(tail.lines, last.lines);
@@ -183,7 +154,6 @@ mod tests {
         let (_dir, journal) = journal(&[
             exec("t1", "make"),
             result("t1", "first", Some(2)),
-            // A harness refreshed the same call; the last record is its own.
             exec("t1", "make all"),
             result("t1", "second", Some(0)),
             AgentEvent::Subagent {
@@ -197,7 +167,6 @@ mod tests {
         ]);
         let chunk = read(&journal, "chat-1", "t1", 0).unwrap();
         assert_eq!((chunk.text.as_str(), chunk.exit_code), ("second", Some(0)));
-        // A subagent's doc reads its root chat's journal.
         let chunk = read(&journal, "chat-1--sub--spawn", "s1", 0).unwrap();
         assert_eq!(chunk.text, "a.rs\nb.rs");
         assert_eq!(journal_chat("chat-1--sub--spawn--sub--x"), "chat-1");
@@ -217,7 +186,6 @@ mod tests {
         }
         assert!(text.contains("[private key redacted]"), "{text}");
         assert!(text.ends_with("done"));
-        // Exactly what the doc's tail would keep of it.
         assert_eq!(
             text,
             zeron_proto::redact::redact_command_output(output).trim_end()
@@ -259,7 +227,6 @@ mod tests {
 
     #[test]
     fn a_big_output_comes_in_chunks_ending_on_characters_and_keeps_its_last_megabyte() {
-        // Multi-byte text, longer than the cap: its end, from a line's start.
         let line = format!("{}\n", "é ".repeat(60));
         let output = line.repeat(TOOL_OUTPUT_MAX_BYTES / line.len() + 500);
         let (_dir, journal) = journal(&[exec("t1", "yes é"), result("t1", &output, Some(0))]);
@@ -272,7 +239,6 @@ mod tests {
         assert!(text.starts_with("é "), "starts on a whole line");
         assert!(output.trim_end().ends_with(&text));
         assert!(chunks >= text.len().div_ceil(TOOL_OUTPUT_CHUNK_BYTES));
-        // An offset inside a character, or past the end, is refused.
         assert!(matches!(
             read(&journal, "chat-1", "t1", 1),
             Err(ToolOutputError::BadOffset)
@@ -286,7 +252,6 @@ mod tests {
     #[test]
     fn a_missing_journal_or_call_or_result_says_so() {
         let (_dir, journal) = journal(&[exec("t1", "sleep 100")]);
-        // An old chat whose journal is gone, or a tool it never recorded.
         assert!(matches!(
             read(&journal, "old-chat", "t1", 0),
             Err(ToolOutputError::NotAvailable)

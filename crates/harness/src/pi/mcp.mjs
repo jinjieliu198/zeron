@@ -1,4 +1,3 @@
-// Per-run Zeron delegation bridge. No global settings or packages are modified.
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
@@ -30,7 +29,6 @@ export default function (pi) {
         cleanup();
         reject(new Error("Zeron MCP request cancelled"));
       };
-      // wait_for_turn can legitimately wait several minutes.
       const timer = setTimeout(() => {
         cleanup();
         reject(new Error(`Zeron MCP ${method} timed out`));
